@@ -235,6 +235,44 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_0(
     return sum;
 }
 
+// 4 high bits (bit l = value l) -> bit 2 of byte l
+static __device__ __forceinline__ int q3_0_expand_hi4(const int h) {
+    return ((h & 1) << 2) | ((h & 2) << 9) | ((h & 4) << 16) | ((h & 8) << 23);
+}
+
+template<int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q3_0(
+    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
+
+    const block_q3_0 * K_q3_0 = (const block_q3_0 *) K_c;
+    GGML_UNUSED(Q_v);
+
+    float sum = 0.0f;
+
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
+        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
+
+        // values 4j..4j+3 of block ib: low bits = 4 bytes at qs + 4*(j%8), shift 2*(j/8); high bits = nibble j of qh
+        const int ib = k_KQ / (QK3_0/4);
+        const int j  = k_KQ % (QK3_0/4);
+
+        int v;
+        ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_q3_0[ib].qs + sizeof(int)*(j % 8));
+        v = (v >> (2*(j / 8))) & 0x03030303;
+        v |= q3_0_expand_hi4(K_q3_0[ib].qh[j/2] >> (4*(j % 2)));
+        const int u = Q_q8[k_KQ_0/nthreads];
+
+        const int sumi = ggml_cuda_dp4a(v, u, 0);
+
+        // Q_ds.y is the sum of the whole 32-value q8_1 block (QI8_1 ints), so each int subtracts 4/QI8_1 of it
+        const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
+        sum += __half2float(K_q3_0[ib].d) * (sumi*Q_ds.x - (4.0f/QI8_1)*Q_ds.y);
+    }
+
+    return sum;
+}
+
 template<int D, int nthreads>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_1(
     const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
@@ -474,6 +512,45 @@ static __device__ __forceinline__ void dequantize_V_f8_e4m3(const void * GGML_CU
 #pragma unroll
     for (int l = 0; l < ne; ++l) {
         ((T *) dst)[l] = ggml_cuda_cast<T>(tmp[l]);
+    }
+}
+
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_q3_0(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
+    const block_q3_0 * x = (const block_q3_0 *) vx;
+
+    const int64_t ib = i0 / QK3_0;
+    const int     i  = i0 % QK3_0;
+
+    int q = 0;
+    static_assert(ne == 2 || ne == 4, "bad ne");
+    ggml_cuda_memcpy_1<ne, 2>(&q, x[ib].qs + i % (QK3_0/4));
+    q = (q >> (2*(i / (QK3_0/4)))) & 0x03030303;
+    q |= q3_0_expand_hi4((x[ib].qh[i/8] >> (i % 8)) & ((1 << ne) - 1));
+    q = __vsub4(q, 0x04040404);
+
+    const int8_t * q8 = (const int8_t *) &q;
+
+    if constexpr (std::is_same_v<T, half>) {
+#ifdef FP16_AVAILABLE
+        const half2 d = __half2half2(x[ib].d);
+
+#pragma unroll
+        for (int l0 = 0; l0 < ne; l0 += 2) {
+            ((half2 *) dst)[l0/2] = d * make_half2(q8[l0 + 0], q8[l0 + 1]);
+        }
+#else
+        NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+    } else if constexpr (std::is_same_v<T, float>) {
+        const float d = x[ib].d;
+
+#pragma unroll
+        for (int l = 0; l < ne; ++l) {
+            ((float *) dst)[l] = d * q8[l];
+        }
+    } else {
+        static_assert(std::is_same_v<T, void>, "bad type");
     }
 }
 
@@ -950,6 +1027,8 @@ template <ggml_type type_K, int D, int nthreads>
 constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
     if constexpr (type_K == GGML_TYPE_F16) {
         return vec_dot_fattn_vec_KQ_f16<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_Q3_0) {
+        return vec_dot_fattn_vec_KQ_q3_0<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_Q4_0) {
         return vec_dot_fattn_vec_KQ_q4_0<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_Q4_1) {
@@ -974,6 +1053,8 @@ template <ggml_type type_V, typename T, int ne>
 constexpr __device__ dequantize_V_t get_dequantize_V() {
     if constexpr (type_V == GGML_TYPE_F16) {
         return dequantize_V_f16<T, ne>;
+    } else if constexpr (type_V == GGML_TYPE_Q3_0) {
+        return dequantize_V_q3_0<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_Q4_0) {
         return dequantize_V_q4_0<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_Q4_1) {

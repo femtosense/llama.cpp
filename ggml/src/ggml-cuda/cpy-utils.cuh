@@ -14,6 +14,66 @@ static __device__ __forceinline__ int best_index_int8(int n, const int8_t * val,
     return x - val[mu-1] < val[mu] - x ? mu-1 : mu;
 }
 
+static __device__ void quantize_f32_q3_0_block(const float * __restrict__ x, block_q3_0 * __restrict__ y) {
+    float amax = 0.0f;
+    float vmax = 0.0f;
+
+    for (int j = 0; j < QK3_0; ++j) {
+        const float v = x[j];
+        if (amax < fabsf(v)) {
+            amax = fabsf(v);
+            vmax = v;
+        }
+    }
+
+    // d = s*vmax/-4, s from the grid of quantize_row_q3_0_ref, least squared error with the fp16 d
+    const float grid[8] = {1.0f, 0.95f, 0.9f, 0.85f, 0.8f, 0.75f, 0.7f, 0.65f};
+    half  best_dh  = __float2half(0.0f);
+    float best_err = INFINITY;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const half  dh = __float2half(grid[s]*vmax/-4.0f);
+        const float d  = __half2float(dh);
+        const float id = d != 0.0f ? 1.0f/d : 0.0f;
+        float err = 0.0f;
+        for (int j = 0; j < QK3_0; ++j) {
+            const int   q = max(-4, min(3, (int) floorf(x[j]*id + 0.5f)));
+            const float e = x[j] - d*q;
+            err += e*e;
+        }
+        if (err < best_err) {
+            best_err = err;
+            best_dh  = dh;
+        }
+    }
+
+    const float d  = __half2float(best_dh);
+    const float id = d != 0.0f ? 1.0f/d : 0.0f;
+    y->d = best_dh;
+
+    // qs[b] holds values b, b+32, b+64, b+96; qh[b] holds values 8b..8b+7
+#pragma unroll
+    for (int b = 0; b < QK3_0/4; ++b) {
+        uint8_t lo = 0;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int q = max(-4, min(3, (int) floorf(x[b + g*(QK3_0/4)]*id + 0.5f))) + 4;
+            lo |= (q & 3) << (2*g);
+        }
+        y->qs[b] = lo;
+    }
+#pragma unroll
+    for (int b = 0; b < QK3_0/8; ++b) {
+        uint8_t hi = 0;
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            const int q = max(-4, min(3, (int) floorf(x[8*b + l]*id + 0.5f))) + 4;
+            hi |= (q >> 2) << l;
+        }
+        y->qh[b] = hi;
+    }
+}
+
 static __device__ void quantize_f32_q4_0_block(const float * __restrict__ x, block_q4_0 * __restrict__ y) {
     float amax = 0.0f;
     float vmax = 0.0f;

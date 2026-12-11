@@ -14,6 +14,9 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+// indexed bias (ggml_flash_attn_ext_set_bias): add bias[bias_idxs[key, query], head, query] to the mask
+constant bool    FC_flash_attn_ext_vec_has_ibias  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
+
 
 template<typename T, typename block_q, void (*deq_t4)(device const block_q *, short, thread T &)>
 struct fa_vec_dequant {
@@ -60,6 +63,8 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * pad,
         device       char * dst,
         device const char * idx,
+        device const char * ibias,
+        device const char * ibias_idx,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -312,6 +317,19 @@ kernel void kernel_flash_attn_ext_vec(
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                     if ((iq1*Q + qq) >= args.ne01) {
                         sm[qq*C + tiisg] = -MAXHALF;
+                    }
+                }
+            }
+
+            // indexed bias: lane tiisg holds key ic0*C + tiisg (ic is reset to 0 for the padded last block)
+            if (FC_flash_attn_ext_vec_has_ibias) {
+                const int kk = ic0*C + tiisg;
+                FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                    if ((iq1*Q + qq) < args.ne01 && kk < args.ne11) {
+                        const int64_t qf  = (int64_t) iq3*args.ne01 + iq1*Q + qq;
+                        const int32_t bin = ((device const int32_t *) ibias_idx)[qf*args.ib_nkv + kk];
+                        const float   b   = ((device const float   *) ibias)[(qf*args.ne02 + iq2)*args.ib_nbins + bin];
+                        sm[qq*C + tiisg] = (half) ((float) sm[qq*C + tiisg] + b);
                     }
                 }
             }

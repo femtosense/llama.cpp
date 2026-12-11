@@ -112,6 +112,9 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 #define VDR_Q2_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
 #define VDR_Q2_0_Q8_1_MMQ  2  // Q2_0 group 64: 128 bits (4 ints) per block, 2 32-element chunks
 
+#define VDR_PTQ1_0_Q8_1_MMVQ 4 // whole 128 block per call (VDR == QI_PTQ1_0): keeps the base-3 byte walk uniform across lanes
+#define VDR_PTQ1_0_Q8_1_MMQ  2 // expanded to signed bytes in the MMQ tile loader
+
 #define VDR_Q4_0_Q8_1_MMVQ 2
 #define VDR_Q4_0_Q8_1_MMQ  4
 
@@ -795,6 +798,96 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     // Apply Q2_0's single scale and this chunk's Q8_1 scale
     const float d8 = __low2float(bq8_1_chunk->ds);
     return d2 * d8 * sumi;
+}
+
+// PTQ1_0 helpers (ported from PrismML's llama.cpp fork).
+// Four packed base-3 bytes advance in the low bytes of 16-bit lanes, so one 32-bit multiply steps two
+// trit streams at once (3*255 < 2^16, no cross-lane carry). Trit n of byte b is ((b*3^n mod 256)*3) >> 8.
+// The byte shuffles are one v_perm_b32 on AMD (selector byte 0x0C reads as zero) and one PRMT on NVIDIA.
+static __device__ __forceinline__ void ptq1_0_split4(const uint32_t packed, uint32_t & lo, uint32_t & hi) {
+#if defined(GGML_USE_HIP)
+    lo = __builtin_amdgcn_perm(0u, packed, 0x0C010C00u); // [b0, 0, b1, 0]
+    hi = __builtin_amdgcn_perm(0u, packed, 0x0C030C02u); // [b2, 0, b3, 0]
+#else
+    lo = __byte_perm(packed, 0, 0x4140); // [b0, 0, b1, 0]
+    hi = __byte_perm(packed, 0, 0x4342); // [b2, 0, b3, 0]
+#endif // defined(GGML_USE_HIP)
+}
+
+// Gathers the trit byte (byte 1 of each 16-bit lane) of two stepped words into four digits {0, 1, 2}.
+static __device__ __forceinline__ int ptq1_0_gather4(const uint32_t w_lo, const uint32_t w_hi) {
+#if defined(GGML_USE_HIP)
+    return (int) __builtin_amdgcn_perm(w_hi, w_lo, 0x07050301u);
+#else
+    return (int) __byte_perm(w_lo, w_hi, 0x7531);
+#endif // defined(GGML_USE_HIP)
+}
+
+// Returns the next trit of each of the 4 bytes as unsigned digits {0, 1, 2}, one per byte, and advances
+// lo/hi. Callers subtract 1 per weight through a dp4a of the activations with 0x01010101, which is
+// exact and cheaper than a per-byte subtract (__vsub4 is several instructions on both vendors).
+static __device__ __forceinline__ int ptq1_0_next4(uint32_t & lo, uint32_t & hi) {
+    const uint32_t w_lo = lo * 3u;
+    const uint32_t w_hi = hi * 3u;
+    lo = w_lo & 0x00FF00FFu;
+    hi = w_hi & 0x00FF00FFu;
+    return ptq1_0_gather4(w_lo, w_hi);
+}
+
+// Digits {0, 1, 2} per byte to signed weights {-1, 0, 1} per byte. Setting each high bit first keeps the
+// subtract from borrowing across bytes. For code that stores weights, such as the MMQ tile loader.
+static __device__ __forceinline__ int ptq1_0_signed4(const int q) {
+    return (int) ((((uint32_t) q | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
+}
+
+// PTQ1_0 x Q8_1. One call consumes the full 128-weight block (4 q8_1 blocks), so iqs is always 0.
+static __device__ __forceinline__ float vec_dot_ptq1_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    static_assert(VDR_PTQ1_0_Q8_1_MMVQ == QI_PTQ1_0, "one call per PTQ1_0 block");
+    GGML_UNUSED(iqs);
+
+    const block_ptq1_0 * bq = (const block_ptq1_0 *) vbq + kbx;
+    int sumi[4] = { 0, 0, 0, 0 }; // sum of digit*u per q8_1 block
+    int sumu[4] = { 0, 0, 0, 0 }; // sum of u per q8_1 block: weight = digit - 1
+
+    // qs[0..15]: trit t of qs[m] is element 16*t + m; qs[16..23]: trit t of qs[16+m] is element 80 + 8*t + m.
+    // Four consecutive bytes give four consecutive elements, which never straddle a 32-element q8_1 block.
+#pragma unroll
+    for (int w = 0; w < 6; ++w) {
+        uint32_t lo, hi;
+        ptq1_0_split4(get_int_b4(bq->qs, w), lo, hi);
+#pragma unroll
+        for (int t = 0; t < 5; ++t) {
+            const int q = ptq1_0_next4(lo, hi);
+            const int e = w < 4 ? 16*t + 4*w : 80 + 8*t + 4*(w - 4);
+            const int u = get_int_b4(bq8_1[e >> 5].qs, (e & 31) >> 2);
+            sumi[e >> 5] = ggml_cuda_dp4a(q, u, sumi[e >> 5]);
+            sumu[e >> 5] = ggml_cuda_dp4a(0x01010101, u, sumu[e >> 5]);
+        }
+    }
+
+    // qh[h]: trit t is element 120 + 2*t + h. Step both bytes together in one word's 16-bit lanes; two
+    // steps give elements 120 + 4*j .. 123 + 4*j in order, so ints 6 and 7 of the last q8_1 block.
+    {
+        uint32_t v = (uint32_t) bq->qh[0] | ((uint32_t) bq->qh[1] << 16);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint32_t w0 = v * 3u;
+            v = w0 & 0x00FF00FFu;
+            const uint32_t w1 = v * 3u;
+            v = w1 & 0x00FF00FFu;
+            const int u = get_int_b4(bq8_1[3].qs, 6 + j);
+            sumi[3] = ggml_cuda_dp4a(ptq1_0_gather4(w0, w1), u, sumi[3]);
+            sumu[3] = ggml_cuda_dp4a(0x01010101, u, sumu[3]);
+        }
+    }
+
+    float acc = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        acc += __low2float(bq8_1[k].ds) * (float) (sumi[k] - sumu[k]);
+    }
+    return (float) bq->d * acc;
 }
 
 static __device__ __forceinline__ float vec_dot_q4_0_q8_1(

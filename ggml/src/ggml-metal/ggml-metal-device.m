@@ -122,6 +122,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_Q5_0,         fa_q5_0)        \
     X(FA_Q5_1,         fa_q5_1)        \
     X(FA_Q8_0,         fa_q8_0)        \
+    X(FA_Q3_0,         fa_q3_0)        \
     X(FA_TENSOR,       fa_tensor)      \
     X(FA_VEC_F8_E4M3,  fa_vec_f8_e4m3) \
     X(FA_VEC_F16,      fa_vec_f16)     \
@@ -131,6 +132,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_VEC_Q5_0,     fa_vec_q5_0)    \
     X(FA_VEC_Q5_1,     fa_vec_q5_1)    \
     X(FA_VEC_Q8_0,     fa_vec_q8_0)    \
+    X(FA_VEC_Q3_0,     fa_vec_q3_0)    \
     X(MUL_MV,          mul_mv)         \
     X(MUL_MV_MMA,      mul_mv_mma)     \
     X(MUL_MM,          mul_mm)         \
@@ -1630,6 +1632,7 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_NVFP4:
             switch (tdst) {
                 case GGML_TYPE_F32:
@@ -1857,7 +1860,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
-            if (ggml_flash_attn_ext_has_bias(op)) {
+            // indexed bias: added by the dense (non-vec and vec) kernels; not with K/V row lists
+            if (ggml_flash_attn_ext_has_bias(op) && (op->src[7] == NULL || op->src[5] != NULL)) {
                 return false;
             }
             // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
@@ -1936,6 +1940,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_TYPE_Q4_1:
                 case GGML_TYPE_Q5_0:
                 case GGML_TYPE_Q5_1:
+                    break;
+                case GGML_TYPE_Q3_0:
+                    // fork KV type: kernels instantiated for head size 128 only
+                    if (op->src[1]->ne[0] != 128 || op->src[2]->ne[0] != 128) {
+                        return false;
+                    }
                     break;
                 case GGML_TYPE_F8_E4M3:
                     if (op->src[1]->ne[0] % 32 != 0 || op->src[2]->ne[0] % 32 != 0) {
@@ -2096,6 +2106,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_TQ2_0:
+                    case GGML_TYPE_Q3_0:
                         return true;
                     default:
                         return false;

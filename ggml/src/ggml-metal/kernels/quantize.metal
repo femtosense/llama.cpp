@@ -262,6 +262,7 @@ template [[host_name("kernel_cpy_q8_0_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<
 template [[host_name("kernel_cpy_nvfp4_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_nvfp4, 4, dequantize_nvfp4>;
 
 template [[host_name("kernel_cpy_tq2_0_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_tq2_0, QK_NL, dequantize_tq2_0>;
+template [[host_name("kernel_cpy_ptq1_0_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_ptq1_0, 8    , dequantize_ptq1_0>;
 
 template [[host_name("kernel_cpy_q1_0_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_q1_0, 8, dequantize_q1_0>;
 template [[host_name("kernel_cpy_q2_0_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_q2_0, 4, dequantize_q2_0>;
@@ -273,6 +274,7 @@ template [[host_name("kernel_cpy_q8_0_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<
 template [[host_name("kernel_cpy_nvfp4_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_nvfp4, 4, dequantize_nvfp4>;
 
 template [[host_name("kernel_cpy_tq2_0_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_tq2_0, QK_NL, dequantize_tq2_0>;
+template [[host_name("kernel_cpy_ptq1_0_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_ptq1_0, 8    , dequantize_ptq1_0>;
 
 template<typename T>
 static void concat_copy(device const char * src, device char * dst, const int n, const int tid, const int nth) {
@@ -562,6 +564,8 @@ template [[host_name("kernel_get_rows_iq1_m")]]   kernel get_rows_q_t kernel_get
 template [[host_name("kernel_get_rows_iq4_nl")]]  kernel get_rows_q_t kernel_get_rows_q<block_iq4_nl,  2,     dequantize_iq4_nl>;
 template [[host_name("kernel_get_rows_iq4_xs")]]  kernel get_rows_q_t kernel_get_rows_q<block_iq4_xs,  QK_NL, dequantize_iq4_xs>;
 template [[host_name("kernel_get_rows_tq2_0")]]   kernel get_rows_q_t kernel_get_rows_q<block_tq2_0,   QK_NL, dequantize_tq2_0>;
+template [[host_name("kernel_get_rows_q3_0")]]     kernel get_rows_q_t kernel_get_rows_q<block_q3_0,     8    , dequantize_q3_0>;
+template [[host_name("kernel_get_rows_ptq1_0")]]   kernel get_rows_q_t kernel_get_rows_q<block_ptq1_0,   8    , dequantize_ptq1_0>;
 
 template<typename TS, typename TI, short QK, typename block_q, void (*quantize_func)(device const float *, device block_q &)>
 kernel void kernel_set_rows_q(
@@ -735,4 +739,103 @@ typedef decltype(kernel_set_rows_q<float, int64_t, QK_K, block_tq2_0, quantize_t
 
 template [[host_name("kernel_set_rows_f32_i64_tq2_0")]]  kernel set_rows_qK_t kernel_set_rows_q<float, int64_t, QK_K, block_tq2_0, quantize_tq2_0>;
 template [[host_name("kernel_set_rows_f32_i32_tq2_0")]]  kernel set_rows_qK_t kernel_set_rows_q<float, int32_t, QK_K, block_tq2_0, quantize_tq2_0>;
+// Q3_0 KV-cache writes: one simdgroup per 128-value block instead of one thread per block. A decode step
+// writes only a few blocks per row, so the serial quantize_q3_0 (10 passes over the block) ran on a handful
+// of threads. Lane l holds values l, l+32, l+64, l+96, which are the four 2-bit fields of qs[l]. Same
+// algorithm and tie-breaking as quantize_q3_0 (first index of the max |x|, lowest grid step on equal error);
+// the error sums are reduced in another order, so a block whose candidates are within rounding of each other
+// can pick a neighbouring scale. The host dispatches one threadgroup per row with 32*nsg threads.
+template<typename TI>
+kernel void kernel_set_rows_q3_0_sg(
+        constant ggml_metal_kargs_set_rows & args,
+        device const  void * src0,
+        device const  void * src1,
+        device       float * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+#pragma METAL fp math_mode(safe)
+    const int32_t i01 = tgpig.x;
+    const int32_t i02 = tgpig.y;
+    const int32_t i03 = tgpig.z;
+
+    const int32_t i12 = i03%args.ne12;
+    const int32_t i11 = i02%args.ne11;
+    const int32_t i10 = i01;
+
+    const TI i1 = ((const device TI *) ((const device char *) src1 + i10*args.nb10 + i11*args.nb11 + i12*args.nb12))[0];
+
+          device block_q3_0 * dst_row = (      device block_q3_0 *) ((      device char *) dst  +  i1*args.nb1  + i02*args.nb2  + i03*args.nb3);
+    const device float      * src_row = (const device float      *) ((const device char *) src0 + i01*args.nb01 + i02*args.nb02 + i03*args.nb03);
+
+    const short nsg = ntg.x/N_SIMDWIDTH;
+
+    for (int ind = sgitg; ind < args.nk0; ind += nsg) {
+        const device float * x = src_row + QK3_0*ind;
+
+        float v[4];
+        for (short g = 0; g < 4; ++g) {
+            v[g] = x[tiisg + 32*g];
+        }
+
+        float amax = -1.0f;
+        int   imax = 0;
+        float vmax = 0.0f;
+        for (short g = 0; g < 4; ++g) {
+            if (fabs(v[g]) > amax) { amax = fabs(v[g]); imax = tiisg + 32*g; vmax = v[g]; }
+        }
+        for (ushort off = 16; off > 0; off >>= 1) {
+            const float a2 = simd_shuffle_xor(amax, off);
+            const int   i2 = simd_shuffle_xor(imax, off);
+            const float v2 = simd_shuffle_xor(vmax, off);
+            if (a2 > amax || (a2 == amax && i2 < imax)) { amax = a2; imax = i2; vmax = v2; }
+        }
+
+        const float grid[8] = {1.0f, 0.95f, 0.9f, 0.85f, 0.8f, 0.75f, 0.7f, 0.65f};
+        half  best_dh  = 0.0h;
+        float best_err = INFINITY;
+        for (short sc = 0; sc < 8; ++sc) {
+            const half  dh = (half)(grid[sc]*vmax/-4.0f);
+            const float d  = (float) dh;
+            const float id = d != 0.0f ? 1.0f/d : 0.0f;
+            float err = 0.0f;
+            for (short g = 0; g < 4; ++g) {
+                const int   q = max(-4, min(3, (int) floor(v[g]*id + 0.5f)));
+                const float e = v[g] - d*q;
+                err += e*e;
+            }
+            err = simd_broadcast_first(simd_sum(err)); // one value for every lane, so all lanes pick the same scale
+            if (err < best_err) { best_err = err; best_dh = dh; }
+        }
+
+        const float d  = (float) best_dh;
+        const float id = d != 0.0f ? 1.0f/d : 0.0f;
+
+        int q[4];
+        for (short g = 0; g < 4; ++g) {
+            q[g] = max(-4, min(3, (int) floor(v[g]*id + 0.5f))) + 4;
+        }
+
+        device block_q3_0 & b = dst_row[ind];
+        if (tiisg == 0) {
+            b.d = best_dh;
+        }
+        b.qs[tiisg] = (uint8_t) ((q[0] & 3) | ((q[1] & 3) << 2) | ((q[2] & 3) << 4) | ((q[3] & 3) << 6));
+
+        // qh[k] holds the high bits of values 8k..8k+7: OR together each aligned 8-lane group
+        for (short g = 0; g < 4; ++g) {
+            uint hb = (uint) (q[g] >> 2) << (tiisg % 8);
+            hb |= simd_shuffle_xor(hb, 4);
+            hb |= simd_shuffle_xor(hb, 2);
+            hb |= simd_shuffle_xor(hb, 1);
+            if (tiisg % 8 == 0) {
+                b.qh[4*g + tiisg/8] = (uint8_t) hb;
+            }
+        }
+    }
+}
+
+template [[host_name("kernel_set_rows_f32_i64_q3_0")]]   kernel decltype(kernel_set_rows_q3_0_sg<int64_t>) kernel_set_rows_q3_0_sg<int64_t>;
+template [[host_name("kernel_set_rows_f32_i32_q3_0")]]   kernel decltype(kernel_set_rows_q3_0_sg<int32_t>) kernel_set_rows_q3_0_sg<int32_t>;
 

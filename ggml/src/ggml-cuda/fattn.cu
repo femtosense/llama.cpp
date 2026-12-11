@@ -521,6 +521,23 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     const ggml_type type_K = type_K_in == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_K_in;
     const ggml_type type_V = type_V_in == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_V_in;
     FATTN_VEC_CASES_ALL_D(F16,  F16)
+    FATTN_VEC_CASES_ALL_D(Q3_0, Q3_0)
+    FATTN_VEC_CASES_ALL_D(Q3_0, F16)
+    FATTN_VEC_CASES_ALL_D(F16, Q3_0)
+    FATTN_VEC_CASES_ALL_D(Q3_0, Q4_0)
+    FATTN_VEC_CASES_ALL_D(Q4_0, Q3_0)
+    FATTN_VEC_CASES_ALL_D(Q3_0, Q4_1)
+    FATTN_VEC_CASES_ALL_D(Q4_1, Q3_0)
+    FATTN_VEC_CASES_ALL_D(Q3_0, Q5_0)
+    FATTN_VEC_CASES_ALL_D(Q5_0, Q3_0)
+    FATTN_VEC_CASES_ALL_D(Q3_0, Q5_1)
+    FATTN_VEC_CASES_ALL_D(Q5_1, Q3_0)
+    FATTN_VEC_CASES_ALL_D(Q3_0, Q8_0)
+    FATTN_VEC_CASES_ALL_D(Q8_0, Q3_0)
+    FATTN_VEC_CASES_ALL_D(Q3_0, BF16)
+    FATTN_VEC_CASES_ALL_D(BF16, Q3_0)
+    FATTN_VEC_CASES_ALL_D(Q3_0, F8_E4M3)
+    FATTN_VEC_CASES_ALL_D(F8_E4M3, Q3_0)
     FATTN_VEC_CASES_ALL_D(Q4_0, F16)
     FATTN_VEC_CASES_ALL_D(Q4_1, F16)
     FATTN_VEC_CASES_ALL_D(Q5_0, F16)
@@ -629,6 +646,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         case GGML_TYPE_F32:
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
+        case GGML_TYPE_Q3_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -745,7 +763,20 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (Q->ne[0] != 128 && !(Q->ne[0] == 64 && logit_softcap == 0.0f)) {
             return BEST_FATTN_KERNEL_NONE;
         }
-        if (logit_softcap == 0.0f && Q->ne[1] == 1 && n_kv % FATTN_KQ_STRIDE == 0 &&
+        // the tile kernel only reads f16 K/V: with a quantized cache it would first convert the whole cache of the layer
+        // to f16 (3.6x the q4_0 size, held in the compute buffer for the longest context). The vec kernel reads the
+        // quantized K/V in place, so batches use it too (one query per block) unless GGML_CUDA_FA_TILE_QKV is set.
+        // Below GGML_CUDA_FA_VEC_MIN_KV cache rows (default 2048) the f16 copy is small and tile is faster, so batches
+        // keep tile there (e.g. the sliding-window layers, whose cache is ~n_swa + n_ubatch rows). The buffer is
+        // reserved at full context (vec), so a short-context tile graph can grow it by at most that copy.
+        static const bool tile_qkv = getenv("GGML_CUDA_FA_TILE_QKV") != nullptr;
+        static const int64_t vec_min_kv = [] {
+            const char * e = getenv("GGML_CUDA_FA_VEC_MIN_KV");
+            return e ? (int64_t) atoll(e) : (int64_t) 2048;
+        }();
+        const bool kv_quantized = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
+        const bool vec_batch = kv_quantized && !tile_qkv && n_kv >= vec_min_kv;
+        if (logit_softcap == 0.0f && (Q->ne[1] == 1 || vec_batch) && n_kv % FATTN_KQ_STRIDE == 0 &&
                 ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
             return BEST_FATTN_KERNEL_VEC;
         }

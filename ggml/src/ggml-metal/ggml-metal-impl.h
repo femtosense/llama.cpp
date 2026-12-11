@@ -109,6 +109,9 @@
 #define N_R0_TQ2_0 4
 #define N_SG_TQ2_0 2
 
+#define N_R0_PTQ1_0 4
+#define N_SG_PTQ1_0 2
+
 // function constants offsets
 #define FC_FLASH_ATTN_EXT_PAD          100
 #define FC_FLASH_ATTN_EXT_BLK          200
@@ -484,6 +487,8 @@ typedef struct {
     float    m1;
     int32_t  n_head_log2;
     float    logit_softcap;
+    int32_t  ib_nbins; // indexed bias (ggml_flash_attn_ext_set_bias): bias->ne[0]
+    int32_t  ib_nkv;   //                                              bias_idxs->ne[0]
 } ggml_metal_kargs_flash_attn_ext;
 
 typedef struct {
@@ -520,6 +525,8 @@ typedef struct {
     int32_t  n_head_log2;
     float    logit_softcap;
     int32_t  n_kv_max_padded;
+    int32_t  ib_nbins; // indexed bias (ggml_flash_attn_ext_set_bias): bias->ne[0]
+    int32_t  ib_nkv;   //                                              bias_idxs->ne[0]
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {

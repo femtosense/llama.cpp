@@ -377,6 +377,40 @@ void dequantize_q8_0_t4(device const block_q8_0 *xb, short il, thread type4 & re
     reg = (type4) (float4(qs[il]) * d);
 }
 
+// Q3_0 (fork KV-cache type): element j has low 2 bits at bits 2*(j/32) of qs[j%32] and high bit at bit j%8 of
+// qh[j/8]; x = d*(q - 4).
+template <typename type4x4>
+void dequantize_q3_0(device const block_q3_0 * xb, short il, thread type4x4 & reg) {
+    // elements 16*il .. 16*il + 15
+    const float d  = xb->d;
+    const short sh = 2*(il/2);
+    device const uint8_t * qs = xb->qs + 16*(il%2);
+    const uint h = (uint) xb->qh[2*il] | ((uint) xb->qh[2*il + 1] << 8);
+
+    float4x4 reg_f;
+    for (int i = 0; i < 16; ++i) {
+        const int q = ((qs[i] >> sh) & 3) | (((h >> i) & 1) << 2);
+        reg_f[i/4][i%4] = d*(float)(q - 4);
+    }
+    reg = (type4x4) reg_f;
+}
+
+template <typename type4>
+void dequantize_q3_0_t4(device const block_q3_0 * xb, short il, thread type4 & reg) {
+    // elements 4*il .. 4*il + 3
+    const float d  = xb->d;
+    const short sh = 2*(il/8);
+    device const uint8_t * qs = xb->qs + 4*(il%8);
+    const uint h = (uint) xb->qh[il/2] >> (4*(il%2));
+
+    float4 r;
+    for (int i = 0; i < 4; ++i) {
+        const int q = ((qs[i] >> sh) & 3) | (((h >> i) & 1) << 2);
+        r[i] = d*(float)(q - 4);
+    }
+    reg = (type4) r;
+}
+
 template <typename type4x4>
 void dequantize_mxfp4(device const block_mxfp4 * xb, short il, thread type4x4 & reg) {
     device const uint8_t * q2 = (device const uint8_t *)xb->qs;
@@ -789,6 +823,40 @@ void dequantize_iq4_xs(device const block_iq4_xs * xb, short il, thread type4x4 
         reg[i][2] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8[2]]);
         reg[i][3] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8[3]]);
     }
+}
+
+// PTQ1_0: 128 ternary weights per block, base-3 packed (block_ptq1_0 in ggml-common.h). Trit n of byte b is
+// ((uint8_t)(b*3^n) * 3) >> 8, minus 1. Element map: trit n of qs[m] (m < 16) is 16n + m; trit n of qs[16 + m]
+// (m < 8) is 80 + 8n + m; trit t of qh[h] is 120 + 2t + h. So 16-weight chunk il is:
+//   il 0..4: trit il of qs[0..15]
+//   il 5..7: trit 2(il-5) of qs[16..23], then trit 2(il-5)+1 of qs[16..23] (il 5, 6) or qh (il 7)
+static inline float ptq1_0_trit(uint b, short n) {
+    // 3^n without a lookup table (a thread-local array would spill to memory)
+    const uint p3 = n == 0 ? 1u : n == 1 ? 3u : n == 2 ? 9u : n == 3 ? 27u : 81u;
+    return (float)((((b * p3) & 0xFFu) * 3u) >> 8) - 1.0f;
+}
+
+template <typename type4x4>
+void dequantize_ptq1_0(device const block_ptq1_0 * xb, short il, thread type4x4 & reg) {
+    const float d = xb->d;
+    float4x4 reg_f;
+
+    if (il < 5) {
+        for (short m = 0; m < 16; ++m) {
+            reg_f[m/4][m%4] = d * ptq1_0_trit(xb->qs[m], il);
+        }
+    } else {
+        const short n0 = 2*(il - 5);
+        for (short m = 0; m < 8; ++m) {
+            reg_f[m/4][m%4] = d * ptq1_0_trit(xb->qs[16 + m], n0);
+        }
+        for (short m = 0; m < 8; ++m) {
+            const float v = il < 7 ? ptq1_0_trit(xb->qs[16 + m], n0 + 1) : ptq1_0_trit(xb->qh[m%2], m/2);
+            reg_f[2 + m/4][m%4] = d * v;
+        }
+    }
+
+    reg = (type4x4) reg_f;
 }
 
 template <typename type4x4>

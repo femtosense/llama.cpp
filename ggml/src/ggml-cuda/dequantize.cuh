@@ -43,6 +43,31 @@ static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const in
     v.y = (c1 - 1) * d;
 }
 
+static __device__ __forceinline__ void dequantize_ptq1_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_ptq1_0 * x = (const block_ptq1_0 *) vx;
+
+    const float d = x[ib].d;
+
+    v.x = ptq1_0_trit(&x[ib], iqs + 0) * d;
+    v.y = ptq1_0_trit(&x[ib], iqs + 1) * d;
+}
+
+static __device__ __forceinline__ void dequantize_q3_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_q3_0 * x = (const block_q3_0 *) vx;
+
+    const float d = x[ib].d;
+
+    // iqs in [0, 64): values iqs and iqs + 64 share the low-bit byte qs[iqs % 32] (shifts 2*(iqs/32) and +4)
+    const int lo = x[ib].qs[iqs % (QK3_0/4)] >> (2*(iqs / (QK3_0/4)));
+    const int h0 = (x[ib].qh[iqs/8]              >> (iqs % 8)) & 1;
+    const int h1 = (x[ib].qh[(iqs + QK3_0/2)/8]  >> (iqs % 8)) & 1;
+
+    v.x = (((lo     ) & 3) | (h0 << 2)) - 4;
+    v.y = (((lo >> 4) & 3) | (h1 << 2)) - 4;
+    v.x *= d;
+    v.y *= d;
+}
+
 static __device__ __forceinline__ void dequantize_q4_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q4_0 * x = (const block_q4_0 *) vx;
 

@@ -261,3 +261,37 @@ void quantize_tq2_0(device const float * src, device block_tq2_0 & dst) {
         src += 4*32;
     }
 }
+
+// Q3_0: same scale search as quantize_row_q3_0_ref (8 shrink factors of vmax/-4, fp16 d, least squared error).
+void quantize_q3_0(device const float * src, device block_q3_0 & dst) {
+#pragma METAL fp math_mode(safe)
+    float amax = 0.0f, vmax = 0.0f;
+    for (int j = 0; j < QK3_0; j++) {
+        if (amax < fabs(src[j])) { amax = fabs(src[j]); vmax = src[j]; }
+    }
+    const float grid[8] = {1.0f, 0.95f, 0.9f, 0.85f, 0.8f, 0.75f, 0.7f, 0.65f};
+    half best_dh = 0.0h;
+    float best_err = INFINITY;
+    for (int s = 0; s < 8; s++) {
+        const half  dh = (half)(grid[s]*vmax/-4.0f);
+        const float d  = (float) dh;
+        const float id = d != 0.0f ? 1.0f/d : 0.0f;
+        float err = 0.0f;
+        for (int j = 0; j < QK3_0; j++) {
+            const int q = max(-4, min(3, (int) floor(src[j]*id + 0.5f)));
+            const float e = src[j] - d*q;
+            err += e*e;
+        }
+        if (err < best_err) { best_err = err; best_dh = dh; }
+    }
+    const float d  = (float) best_dh;
+    const float id = d != 0.0f ? 1.0f/d : 0.0f;
+    dst.d = best_dh;
+    for (int j = 0; j < QK3_0/4; j++) { dst.qs[j] = 0; }
+    for (int j = 0; j < QK3_0/8; j++) { dst.qh[j] = 0; }
+    for (int j = 0; j < QK3_0; j++) {
+        const int q = max(-4, min(3, (int) floor(src[j]*id + 0.5f))) + 4;
+        dst.qs[j % (QK3_0/4)] |= (q & 3) << (2*(j / (QK3_0/4)));
+        dst.qh[j / 8]         |= (q >> 2) << (j % 8);
+    }
+}
