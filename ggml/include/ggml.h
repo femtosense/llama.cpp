@@ -260,7 +260,14 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        // PTQ1_0: PrismML ternary at group 128 (from PrismML's llama.cpp fork). The id is the
+        // fork's, so GGUFs are interchangeable; 44..142 and 144..145 are unused (the fork's
+        // other private types sit at 142, 144, 145 and are not ported). type_traits arrays are
+        // sized to GGML_TYPE_COUNT and the unused entries stay zero (blck_size == 0).
+        // Q3_0: 3-bit KV-cache type (block 128, 3.125 bpw), local to this fork; never written to GGUF.
+        GGML_TYPE_Q3_0    = 140,
+        GGML_TYPE_PTQ1_0  = 143,
+        GGML_TYPE_COUNT   = 146,
     };
 
     // [TAG_GGML_PREC]
@@ -317,6 +324,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors (same value as PrismML's fork)
     };
 
     // available tensor operations:

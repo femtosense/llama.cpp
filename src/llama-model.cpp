@@ -2244,6 +2244,21 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             throw std::runtime_error("prism.hadamard.weight_names is empty");
         }
 
+        // optional per-weight block sizes (parallel to weight_names), so each weight can use its own block size;
+        // block_size stays the default and the block of the inverse (token_embd) transform
+        std::vector<int32_t> weight_block_sizes;
+        ml.get_arr(LLM_KV_PRISM_HADAMARD_WEIGHT_BLOCK_SIZES, weight_block_sizes, false);
+        if (!weight_block_sizes.empty() && weight_block_sizes.size() != weight_names.size()) {
+            throw std::runtime_error("prism.hadamard.weight_block_sizes length differs from weight_names");
+        }
+        uint32_t min_block = block_size;
+        for (const int32_t b : weight_block_sizes) {
+            if (b <= 0 || (b & (b - 1)) != 0) {
+                throw std::runtime_error(format("invalid prism.hadamard.weight_block_sizes entry: %d", b));
+            }
+            min_block = std::min(min_block, (uint32_t) b);
+        }
+
         if (sign_mode == "explicit") {
             std::vector<int32_t> sign_widths;
             std::vector<int32_t> sign_values;
@@ -2255,7 +2270,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             }
             size_t off = 0;
             for (const int32_t width : sign_widths) {
-                if (width <= 0 || (uint32_t) width % block_size != 0 || off + width > sign_values.size()) {
+                if (width <= 0 || (uint32_t) width % min_block != 0 || off + width > sign_values.size()) {
                     throw std::runtime_error(format("invalid prism.hadamard sign width: %d", width));
                 }
                 if (hdmd.sign_data.count(width)) {
@@ -2286,6 +2301,8 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             case LLM_ARCH_QWEN35:
             case LLM_ARCH_QWEN35MOE:
             case LLM_ARCH_QWEN3NEXT:
+            case LLM_ARCH_INKLING2:      // every folded kind goes through build_lora_mm / build_moe_ffn (src/models/inkling2.cpp)
+            case LLM_ARCH_INKLING2_LOOP: // loop cache slots share the physical weights, and so their rotations
                 break;
             default:
                 throw std::runtime_error(format(
@@ -2297,7 +2314,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         // H*H = I and D*D = I, so W*x = W_f*(H*(D*x)): the graph applies D, then H, to the matmul input
         const auto is_foldable_weight = [](const std::string & name) {
             static const char * kinds[] = {
-                "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output",
+                "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output", "attn_rel",
                 "ffn_gate", "ffn_up", "ffn_down",
                 "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
                 "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
@@ -2327,12 +2344,14 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             return false;
         };
 
-        for (const auto & weight_name : weight_names) {
+        for (size_t wi = 0; wi < weight_names.size(); ++wi) {
+            const std::string & weight_name = weight_names[wi];
+            const uint32_t wblock = weight_block_sizes.empty() ? block_size : (uint32_t) weight_block_sizes[wi];
             if (!is_foldable_weight(weight_name)) {
                 throw std::runtime_error(format(
                     "prism.hadamard: weight '%s' is not on a verified Hadamard-aware matmul path", weight_name.c_str()));
             }
-            if (!hdmd.weight_blocks.emplace(weight_name, block_size).second) {
+            if (!hdmd.weight_blocks.emplace(weight_name, wblock).second) {
                 throw std::runtime_error(format("duplicate prism.hadamard weight: %s", weight_name.c_str()));
             }
         }

@@ -708,6 +708,131 @@ class Q2_0(__Quant, qtype=GGMLQuantizationType.Q2_0):
         return (d * qs.astype(np.float32))
 
 
+# PTQ1_0: PrismML ternary at group 128 (ggml type 143, from PrismML's llama.cpp fork).
+# Block (28 bytes): qs[24] (5 trits per byte), qh[2] (4 trits per byte), d (fp16).
+# Element map (trit n of a byte b is ((uint8)(b * 3**n) * 3) >> 8, n = 0 is the most significant):
+#   trit n of qs[m],      m in 0..15, n in 0..4 -> element      16*n + m
+#   trit n of qs[16 + m], m in 0..7,  n in 0..4 -> element 80 +  8*n + m
+#   trit n of qh[h],      h in 0..1,  n in 0..3 -> element 120 + 2*n + h
+# This matches quantize_row_ptq1_0_ref / dequantize_row_ptq1_0 in ggml-quants.c bit for bit.
+QK_PTQ1_0 = 128
+_PTQ1_0_TYPE_SIZE = 28
+_PTQ1_0_POW5 = np.array([81, 27, 9, 3, 1], dtype=np.uint16)
+_PTQ1_0_POW4 = np.array([81, 27, 9, 3], dtype=np.uint16)  # qh: 4 trits shifted to the top of 5
+_PTQ1_0_DPOW5 = np.array([1, 3, 9, 27, 81], dtype=np.uint8)
+_PTQ1_0_DPOW4 = np.array([1, 3, 9, 27], dtype=np.uint8)
+
+
+def _ptq1_0_pack_trits(t: np.ndarray) -> np.ndarray:
+    """t: uint8 (n_blocks, 128) in {0, 1, 2} (code + 1) -> uint8 (n_blocks, 26) = qs | qh."""
+    n_blocks = t.shape[0]
+    t = t.astype(np.uint16)
+    qs0 = (t[:, :80].reshape((n_blocks, 5, 16)) * _PTQ1_0_POW5.reshape((1, 5, 1))).sum(axis=1)
+    qs1 = (t[:, 80:120].reshape((n_blocks, 5, 8)) * _PTQ1_0_POW5.reshape((1, 5, 1))).sum(axis=1)
+    qh = (t[:, 120:].reshape((n_blocks, 4, 2)) * _PTQ1_0_POW4.reshape((1, 4, 1))).sum(axis=1)
+    q = np.concatenate([qs0, qs1, qh], axis=-1).astype(np.uint16)
+    # ceiling division (243 == 3**5), same as the C reference
+    return ((q * 256 + (243 - 1)) // 243).astype(np.uint8)
+
+
+def _ptq1_0_unpack_trits(q: np.ndarray) -> np.ndarray:
+    """q: uint8 (n_blocks, 26) = qs | qh -> int8 (n_blocks, 128) codes in {-1, 0, 1}.
+
+    Defined for every byte value, exactly like the C dequantizer (bytes >= 243 decode to
+    whatever the C code decodes them to)."""
+    n_blocks = q.shape[0]
+    qs0 = (q[:, None, :16] * _PTQ1_0_DPOW5.reshape((1, 5, 1))).reshape((n_blocks, 80))
+    qs1 = (q[:, None, 16:24] * _PTQ1_0_DPOW5.reshape((1, 5, 1))).reshape((n_blocks, 40))
+    qh = (q[:, None, 24:26] * _PTQ1_0_DPOW4.reshape((1, 4, 1))).reshape((n_blocks, 8))
+    v = np.concatenate([qs0, qs1, qh], axis=-1).astype(np.uint8)  # uint8 products wrap mod 256
+    return ((v.astype(np.uint16) * 3) >> 8).astype(np.int8) - np.int8(1)
+
+
+def ptq1_0_pack_blocks(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """Pack ternary codes and per-group fp16 scales into PTQ1_0 blocks.
+
+    codes:  integer array (..., K) with values in {-1, 0, 1}, K a multiple of 128.
+    scales: array (..., K // 128); converted to float16, which must be exact.
+    Returns uint8 array (..., K // 128 * 28), row-major, ready for GGUFWriter.add_tensor(...,
+    raw_dtype=GGMLQuantizationType.PTQ1_0). Dequantized value of element k is
+    codes[..., k] * scales[..., k // 128].
+    """
+    codes = np.asarray(codes)
+    scales = np.asarray(scales)
+    if codes.ndim < 1 or codes.shape[-1] % QK_PTQ1_0 != 0:
+        raise ValueError(f"codes last dim ({codes.shape[-1:]}) must be a multiple of {QK_PTQ1_0}")
+    if not np.issubdtype(codes.dtype, np.integer):
+        raise TypeError(f"codes must be an integer array, got {codes.dtype}")
+    nb = codes.shape[-1] // QK_PTQ1_0
+    if scales.shape != (*codes.shape[:-1], nb):
+        raise ValueError(f"scales shape {scales.shape} != {(*codes.shape[:-1], nb)}")
+    if codes.size and (codes.min() < -1 or codes.max() > 1):
+        raise ValueError("codes must be in {-1, 0, 1}")
+    if scales.dtype != np.float16:
+        s16 = scales.astype(np.float16)
+        if not np.array_equal(s16.astype(scales.dtype), scales, equal_nan=True):
+            raise ValueError("scales are not exactly representable in float16")
+        scales = s16
+    t = (codes.reshape((-1, QK_PTQ1_0)).astype(np.int16) + 1).astype(np.uint8)
+    q = _ptq1_0_pack_trits(t)
+    d = np.ascontiguousarray(scales.reshape((-1, 1))).view(np.uint8)
+    blocks = np.concatenate([q, d], axis=-1)
+    return blocks.reshape((*codes.shape[:-1], nb * _PTQ1_0_TYPE_SIZE))
+
+
+def pack_ptq1_0(codes: np.ndarray, scales: np.ndarray) -> bytes:
+    """Same as ptq1_0_pack_blocks, returned as raw bytes (C order, little endian scales)."""
+    return ptq1_0_pack_blocks(codes, scales).tobytes()
+
+
+def unpack_ptq1_0(data: bytes | bytearray | memoryview | np.ndarray, shape: Sequence[int] | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Exact inverse of pack_ptq1_0 / ptq1_0_pack_blocks.
+
+    data:  PTQ1_0 bytes, or a uint8 array (..., K // 128 * 28).
+    shape: shape of the codes (..., K); required for raw bytes, inferred for a uint8 array.
+    Returns (codes int8 (..., K) in {-1, 0, 1}, scales float16 (..., K // 128)).
+    """
+    if isinstance(data, np.ndarray):
+        arr = np.ascontiguousarray(data).view(np.uint8)
+        if shape is None:
+            shape = (*arr.shape[:-1], arr.shape[-1] // _PTQ1_0_TYPE_SIZE * QK_PTQ1_0)
+    else:
+        arr = np.frombuffer(data, dtype=np.uint8)
+        if shape is None:
+            shape = (arr.size // _PTQ1_0_TYPE_SIZE * QK_PTQ1_0,)
+    shape = tuple(int(s) for s in shape)
+    if len(shape) < 1 or shape[-1] % QK_PTQ1_0 != 0:
+        raise ValueError(f"shape {shape}: last dim must be a multiple of {QK_PTQ1_0}")
+    n = 1
+    for s in shape:
+        n *= s
+    if arr.size * QK_PTQ1_0 != n * _PTQ1_0_TYPE_SIZE:
+        raise ValueError(f"{arr.size} bytes do not hold a PTQ1_0 tensor of shape {shape}")
+    blocks = arr.reshape((-1, _PTQ1_0_TYPE_SIZE))
+    codes = _ptq1_0_unpack_trits(blocks[:, :26])
+    scales = np.ascontiguousarray(blocks[:, 26:]).view(np.float16)
+    return codes.reshape(shape), scales.reshape((*shape[:-1], shape[-1] // QK_PTQ1_0))
+
+
+class PTQ1_0(__Quant, qtype=GGMLQuantizationType.PTQ1_0):
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        # quantize_row_ptq1_0_ref: d = amax, code = lroundf(x / d)
+        d = abs(blocks).max(axis=-1, keepdims=True)
+        with np.errstate(divide="ignore"):
+            id = np.where(d == 0, 0, 1 / d)
+        t = (np_roundf(blocks * id).astype(np.int8) + np.int8(1)).astype(np.uint8)
+        q = _ptq1_0_pack_trits(t)
+        d = d.astype(np.float16).view(np.uint8)
+        return np.concatenate([q, d], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        q, d = np.hsplit(blocks, [26])
+        d = d.view(np.float16).astype(np.float32)
+        return d * _ptq1_0_unpack_trits(q).astype(np.float32)
+
+
 class MXFP4(__Quant, qtype=GGMLQuantizationType.MXFP4):
     # e2m1 values (doubled)
     # ref: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf

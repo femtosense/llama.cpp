@@ -24,6 +24,7 @@ logger = logging.getLogger("gguf-convert-endian")
 byteswap_tensors: dict[gguf.GGMLQuantizationType, tuple[tuple[int, type[np.unsignedinteger]], ...]] = {
     gguf.GGMLQuantizationType.Q1_0:   ((0,   np.uint16),),                                 # d
     gguf.GGMLQuantizationType.Q2_0:   ((0,   np.uint16),),                                 # d
+    gguf.GGMLQuantizationType.PTQ1_0: ((26,  np.uint16),),                                 # d
     gguf.GGMLQuantizationType.Q4_0:   ((0,   np.uint16),),                                 # d
     gguf.GGMLQuantizationType.Q4_1:   ((0,   np.uint16), (2, np.uint16)),                  # d, m
     gguf.GGMLQuantizationType.Q5_0:   ((0,   np.uint16), (2, np.uint32)),                  # d, qh

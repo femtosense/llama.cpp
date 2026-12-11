@@ -99,6 +99,12 @@ typedef sycl::half2 ggml_half2;
 #define QI2_0 (QK2_0 / 32)
 #define QR2_0 1
 
+#define QI_PTQ1_0 (QK_PTQ1_0 / 32)
+#define QR_PTQ1_0 1
+
+#define QI3_0 (QK3_0 / (4 * QR3_0))
+#define QR3_0 2
+
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
 #define QR4_0 2
@@ -190,6 +196,32 @@ typedef struct {
     uint8_t qs[QK2_0 / 4];   // 2 bits per element
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
+
+// Q3_0: 3-bit symmetric KV-cache quant at block 128 (3.125 bpw). q in [-4, 3], x = d*q.
+// Value i of a block: low 2 bits at bits 2*(i/32) of qs[i%32], high bit at bit i%8 of qh[i/8].
+// The layout lets 4 consecutive values be read as one int (dp4a) for the FlashAttention vec kernel.
+#define QK3_0 128
+typedef struct {
+    ggml_half d;           // delta
+    uint8_t qs[QK3_0 / 4]; // low 2 bits
+    uint8_t qh[QK3_0 / 8]; // high bit
+} block_q3_0;
+static_assert(sizeof(block_q3_0) == sizeof(ggml_half) + QK3_0 / 4 + QK3_0 / 8, "wrong q3_0 block size/padding");
+
+// PTQ1_0: PrismML ternary at group size 128 (ported bit-for-bit from PrismML's llama.cpp
+// fork, ggml type 143). Same base-3 trit packing as TQ1_0 (type 34) but one fp16 scale per
+// 128 weights instead of per 256: 1.75 bpw, lossless for checkpoints that are ternary at
+// group 128. Element map of one block (trit n of a byte is ((uint8_t)(b*3^n) * 3) >> 8):
+//   trit n of qs[m],      m in  0..15, n in 0..4 -> element      16*n + m
+//   trit n of qs[16 + m], m in  0.. 7, n in 0..4 -> element 80 +  8*n + m
+//   trit n of qh[h],      h in  0.. 1, n in 0..3 -> element 120 + 2*n + h
+#define QK_PTQ1_0 128
+typedef struct {
+    uint8_t qs[(QK_PTQ1_0 - 4*QK_PTQ1_0/64)/5]; // 24 B, 5 trits per byte -> 120 values
+    uint8_t qh[QK_PTQ1_0/64];                   //  2 B, 4 trits per byte ->   8 values
+    ggml_half d;                                // scale
+} block_ptq1_0;
+static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0/64 + (QK_PTQ1_0 - 4*QK_PTQ1_0/64)/5, "wrong ptq1_0 block size/padding");
 
 #define QK4_0 32
 typedef struct {

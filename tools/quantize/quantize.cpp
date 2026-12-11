@@ -35,6 +35,7 @@ struct quant_option {
 static const std::vector<quant_option> QUANT_OPTIONS = {
     { "Q1_0",     LLAMA_FTYPE_MOSTLY_Q1_0,     " 1.125 bpw quantization",           },
     { "Q2_0",     LLAMA_FTYPE_MOSTLY_Q2_0,     " 2.25 bpw quantization (group 64)",  },
+    { "PTQ1_0",   LLAMA_FTYPE_MOSTLY_PTQ1_0,   " 1.75 bpw ternarization (group 128, PrismML)", },
     { "Q4_0",     LLAMA_FTYPE_MOSTLY_Q4_0,     " 4.34G, +0.4685 ppl @ Llama-3-8B",  },
     { "Q4_1",     LLAMA_FTYPE_MOSTLY_Q4_1,     " 4.78G, +0.4511 ppl @ Llama-3-8B",  },
     { "MXFP4_MOE",LLAMA_FTYPE_MOSTLY_MXFP4_MOE," MXFP4 MoE",  },
@@ -550,7 +551,7 @@ static bool parse_target_exclude(const char * data, std::vector<ggml_type> & tar
         if (type == GGML_TYPE_COUNT) {
             const bool numeric = !token.empty() && std::all_of(token.begin(), token.end(), [](unsigned char c) { return std::isdigit(c); });
             const long ordinal = numeric ? std::strtol(token.c_str(), nullptr, 10) : -1;
-            if (ordinal >= 0 && ordinal < GGML_TYPE_COUNT) {
+            if (ordinal >= 0 && ordinal < GGML_TYPE_COUNT && ggml_blck_size((ggml_type) ordinal) > 0) { // ids are not contiguous
                 type = (ggml_type)ordinal;
             }
         }
