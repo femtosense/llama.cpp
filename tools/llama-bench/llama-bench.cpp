@@ -1280,6 +1280,8 @@ struct cmd_params_instance {
         cparams.n_batch         = n_batch;
         cparams.n_ubatch        = n_ubatch;
         cparams.type_k          = type_k;
+        if (const char * e = getenv("LLAMA_ARG_CACHE_TYPE_K_SWA")) { cparams.type_k_swa = common_parse_kv_cache_type(e); GGML_ASSERT(cparams.type_k_swa != GGML_TYPE_COUNT); }
+        if (const char * e = getenv("LLAMA_ARG_CACHE_TYPE_V_SWA")) { cparams.type_v_swa = common_parse_kv_cache_type(e); GGML_ASSERT(cparams.type_v_swa != GGML_TYPE_COUNT); }
         cparams.type_v          = type_v;
         cparams.offload_kqv     = !no_kv_offload;
         cparams.flash_attn_type = flash_attn;
