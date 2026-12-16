@@ -11400,6 +11400,139 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
     }
 };
 
+// GGML_OP_FLASH_ATTN_EXT with cell lists (inkling2 sparse attention): an indexed distance bias by list entry, an optional
+// causal mask, and per query a list of distinct cells: random visible cells, a few masked cells, -1 padding
+struct test_flash_attn_ext_cells : public test_case {
+    const int64_t hs;
+    const int64_t nh;       // K/V heads
+    const int64_t gqa;
+    const int64_t kv;
+    const int64_t nb;       // queries per stream
+    const int64_t n_stream;
+    const int64_t n_bins;
+    const ggml_type type_KV;
+    const int64_t n_cells;
+    const bool    with_mask;
+
+    std::vector<int64_t> visible;
+    std::vector<int32_t> cell_list;
+
+    std::string vars() override {
+        return VARS_TO_STR10(hs, nh, gqa, kv, nb, n_stream, n_bins, type_KV, n_cells, with_mask);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_flash_attn_ext_cells(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 3, int64_t kv = 4096, int64_t nb = 1, int64_t n_stream = 2,
+                              int64_t n_bins = 1025, ggml_type type_KV = GGML_TYPE_F16, int64_t n_cells = 1536, bool with_mask = true)
+        : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins), type_KV(type_KV), n_cells(n_cells),
+          with_mask(with_mask) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
+        ggml_set_name(q, "q");
+
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, hs, kv, nh, n_stream);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hs, kv, nh, n_stream);
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+
+        ggml_tensor * m = nullptr;
+        if (with_mask) {
+            m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_stream);
+            ggml_set_name(m, "m");
+        }
+
+        ggml_tensor * cells = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_cells, nb, 1, n_stream);
+        ggml_set_name(cells, "cells");
+
+        ggml_tensor * bias = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_bins, nh*gqa, nb*n_stream);
+        ggml_set_name(bias, "bias");
+
+        ggml_tensor * bias_idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_cells, nb*n_stream);
+        ggml_set_name(bias_idxs, "bias_idxs");
+
+        ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*gqa);
+        ggml_set_name(s, "s");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_sinks(out, s);
+        ggml_flash_attn_ext_set_cells(out, cells);
+        ggml_flash_attn_ext_set_bias(out, bias, bias_idxs);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0xCE11);
+
+        visible.resize(nb*n_stream);
+        for (int64_t s = 0; s < n_stream; ++s) {
+            for (int64_t j = 0; j < nb; ++j) {
+                visible[s*nb + j] = kv - 64*(nb - 1 - j) - 37*s;
+            }
+        }
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> h(ggml_nelements(t));
+                for (int64_t q = 0; q < nb*n_stream; ++q) {
+                    for (int64_t i = 0; i < kv; ++i) {
+                        h[q*kv + i] = ggml_fp32_to_fp16(i < visible[q] ? 0.0f : -INFINITY);
+                    }
+                }
+                ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "cells") == 0) {
+                std::vector<int32_t> & c = cell_list;
+                c.assign(ggml_nelements(t), -1);
+                std::vector<int32_t> order(kv);
+                for (int64_t q = 0; q < nb*n_stream; ++q) {
+                    for (int64_t i = 0; i < kv; ++i) {
+                        order[i] = (int32_t) i;
+                    }
+                    std::shuffle(order.begin(), order.end(), gen);
+                    int64_t n_masked = 0;
+                    for (int64_t i = 0, o = 0; i < n_cells; ++i) {
+                        // most cells visible, at most 3 masked ones (with the mask), every 9th entry is padding
+                        int32_t cell = -1;
+                        while (i % 9 != 4 && o < kv) {
+                            cell = order[o++];
+                            if (cell < visible[q] || (with_mask && n_masked++ < 3)) {
+                                break;
+                            }
+                            cell = -1;
+                        }
+                        c[q*n_cells + i] = cell;
+                    }
+                }
+                ggml_backend_tensor_set(t, c.data(), 0, c.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "bias_idxs") == 0) {
+                // the bin of the distance to each listed cell
+                GGML_ASSERT((int64_t) cell_list.size() == n_cells*nb*n_stream);
+                std::vector<int32_t> idx(ggml_nelements(t));
+                for (int64_t q = 0; q < nb*n_stream; ++q) {
+                    for (int64_t i = 0; i < n_cells; ++i) {
+                        const int64_t c    = cell_list[q*n_cells + i];
+                        const int64_t dist = visible[q] - 1 - c;
+                        idx[q*n_cells + i] = c < 0 || dist < 0 ? n_bins - 1 : (int32_t) std::min<int64_t>(dist, n_bins - 1);
+                    }
+                }
+                ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "bias") == 0) {
+                init_tensor_uniform(t, -4.0f, 4.0f);
+            } else if (strcmp(t->name, "s") == 0) {
+                init_tensor_uniform(t, -10.0f, 10.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_CROSS_ENTROPY_LOSS
 struct test_cross_entropy_loss : public test_case {
     const ggml_type type;
@@ -12179,6 +12312,194 @@ struct test_top_k_rows : public test_top_k_mask {
         ggml_set_name(out, "out");
 
         return out;
+    }
+};
+
+// inkling2 sparse attention lists: top_k of the indexer scores (-inf outside the far cells), then the internal op
+// "ggml_internal_top_k_rows": the live picks in ascending order, then the near cells. Only the lists are compared,
+// the order of top_k is unspecified.
+struct test_top_k_cells : public test_case {
+    const int64_t n_kv;
+    const int64_t n_top;
+    const int64_t n_near;
+    const int64_t nb;
+    const int64_t ns;
+    const int64_t n_far; // finite scores per row, can be fewer than n_top
+
+    std::string vars() override {
+        return VARS_TO_STR6(n_kv, n_top, n_near, nb, ns, n_far);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    // with fewer far cells than k the backends pick different -inf cells, whose entries are -1: compare the pick
+    // entries of each row as a sorted set, the near entries as they are
+    double err(const float * a, const float * b, size_t n) override {
+        const size_t n_row = n_top + n_near;
+        GGML_ASSERT(n % n_row == 0);
+        std::vector<float> ra(n_top);
+        std::vector<float> rb(n_top);
+        double result = 0.0;
+        for (size_t r = 0; r < n; r += n_row) {
+            ra.assign(a + r, a + r + n_top);
+            rb.assign(b + r, b + r + n_top);
+            std::sort(ra.begin(), ra.end());
+            std::sort(rb.begin(), rb.end());
+            for (int64_t i = 0; i < n_top; ++i) {
+                result += ra[i] != rb[i];
+            }
+            for (int64_t i = n_top; i < (int64_t) n_row; ++i) {
+                result += a[r + i] != b[r + i];
+            }
+        }
+        return result;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_top_k_cells(int64_t n_kv = 65536, int64_t n_top = 2048, int64_t n_near = 1024, int64_t nb = 1, int64_t ns = 2, int64_t n_far = 60000)
+        : n_kv(n_kv), n_top(n_top), n_near(n_near), nb(nb), ns(ns), n_far(n_far) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * score = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_kv, nb, 1, ns);
+        ggml_set_name(score, "score");
+
+        ggml_tensor * near = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_near, nb, 1, ns);
+        ggml_set_name(near, "near");
+
+        ggml_tensor * top_k = ggml_top_k(ctx, score, n_top);
+        ggml_set_name(top_k, "top_k");
+
+        ggml_tensor * args[] = { top_k, score, nullptr, near };
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_I32, n_top + n_near, nb, 1, ns, args, 4, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_top_k_rows"));
+        const int32_t params[2] = { (int32_t) n_kv, 1 };
+        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x70C3);
+
+        // per row: n_far far cells with distinct scores, n_near near cells (-1 padded), the rest invisible
+        std::vector<float>   score(n_kv*nb*ns);
+        std::vector<int32_t> near(n_near*nb*ns);
+        std::vector<int32_t> order(n_kv);
+        std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+        for (int64_t r = 0; r < nb*ns; ++r) {
+            for (int64_t i = 0; i < n_kv; ++i) {
+                order[i] = (int32_t) i;
+            }
+            std::shuffle(order.begin(), order.end(), gen);
+            for (int64_t i = 0; i < n_kv; ++i) {
+                score[r*n_kv + i] = -INFINITY;
+            }
+            for (int64_t i = 0; i < n_far && i < n_kv; ++i) {
+                // a third of the far cells score exactly 0 (all heads rectified to 0): ties
+                score[r*n_kv + order[i]] = i % 3 == 1 ? 0.0f : dis(gen) + 1e-6f*(float) i;
+            }
+            for (int64_t i = 0; i < n_near; ++i) {
+                const int64_t o = n_far + i;
+                near[r*n_near + i] = o < n_kv && i % 7 != 3 ? order[o] : -1;
+            }
+        }
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "score") == 0) {
+                ggml_backend_tensor_set(t, score.data(), 0, score.size()*sizeof(float));
+            } else if (strcmp(t->name, "near") == 0) {
+                ggml_backend_tensor_set(t, near.data(), 0, near.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// inkling2 sparse attention from the cell positions on the device: the internal ops "ggml_internal_near_cells" (the cell at
+// each distance below n_near) and "ggml_internal_far_mask" (the visible cells that are not near). The positions are a
+// strided view as in the cache, with empty cells, future cells and a few shared positions.
+struct test_near_far : public test_case {
+    const int64_t n_kv;
+    const int64_t size;   // cells per stream of the cache, >= n_kv
+    const int64_t n_near;
+    const int64_t n_tps;
+    const int64_t ns;
+    const bool    far;    // output the far mask, else the near cells
+
+    std::string vars() override {
+        return VARS_TO_STR6(n_kv, size, n_near, n_tps, ns, far);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    test_near_far(int64_t n_kv = 8192, int64_t size = 8448, int64_t n_near = 1024, int64_t n_tps = 1, int64_t ns = 2, bool far = true)
+        : n_kv(n_kv), size(size), n_near(n_near), n_tps(n_tps), ns(ns), far(far) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * pos_all = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, size, ns);
+        ggml_set_name(pos_all, "pos_all");
+
+        ggml_tensor * q_pos = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_tps, 1, 1, ns);
+        ggml_set_name(q_pos, "q_pos");
+
+        ggml_tensor * cell_pos = ggml_view_4d(ctx, pos_all, n_kv, 1, 1, ns, n_kv*sizeof(float), n_kv*sizeof(float), pos_all->nb[1], 0);
+
+        ggml_tensor * args[] = { cell_pos, q_pos, nullptr };
+        ggml_tensor * near = ggml_custom_4d(ctx, GGML_TYPE_I32, n_near, n_tps, 1, ns, args, 2, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_near_cells"));
+        ggml_set_name(near, far ? "near" : "out");
+        if (!far) {
+            return near;
+        }
+
+        args[2] = near;
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F16, n_kv, n_tps, 1, ns, args, 3, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_far_mask"));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x9EA5);
+
+        // a sequence of n_kv*7/8 tokens in shuffled cells, empty cells, every 97th token shares the position of the last
+        std::vector<float> pos_all(size*ns, -1.0f);
+        std::vector<float> q_pos(n_tps*ns);
+        std::vector<int64_t> order(n_kv);
+        for (int64_t s = 0; s < ns; ++s) {
+            for (int64_t j = 0; j < n_kv; ++j) {
+                order[j] = j;
+            }
+            std::shuffle(order.begin(), order.end(), gen);
+            const int64_t n_tok = n_kv*7/8 - 13*s;
+            int64_t p = 0;
+            for (int64_t i = 0; i < n_tok; ++i) {
+                pos_all[s*size + order[i]] = (float) p;
+                p += i % 97 == 50 ? 0 : 1;
+            }
+            // the queries: the last positions, the later ones are future cells for the earlier queries
+            for (int64_t t = 0; t < n_tps; ++t) {
+                q_pos[s*n_tps + t] = (float) (p - n_tps + t);
+            }
+        }
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "pos_all") == 0) {
+                ggml_backend_tensor_set(t, pos_all.data(), 0, pos_all.size()*sizeof(float));
+            } else if (strcmp(t->name, "q_pos") == 0) {
+                ggml_backend_tensor_set(t, q_pos.data(), 0, q_pos.size()*sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
     }
 };
 
@@ -13169,6 +13490,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 16, 1, 232, true, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 21, 1, 232, true, 8));
     }
+
+    // inkling2 sparse attention: near window and far mask from the cell positions, decode and prefill
+    for (bool far : {false, true}) {
+        test_cases.emplace_back(new test_near_far(8192,   8448,   1024, 1,  2, far));
+        test_cases.emplace_back(new test_near_far(4096,   4096,   1024, 37, 1, far));
+        test_cases.emplace_back(new test_near_far(262144, 262400, 1024, 1,  1, far));
+        test_cases.emplace_back(new test_near_far(777,    1024,   1024, 3,  3, far));
+    }
+
+    // inkling2 sparse attention: decode and prefill rows, some rows with fewer far cells than k
+    test_cases.emplace_back(new test_top_k_cells(65536,  2048, 1024, 1, 2, 60000));
+    test_cases.emplace_back(new test_top_k_cells(65536,  2048, 1024, 3, 1, 1500));
+    test_cases.emplace_back(new test_top_k_cells(262144, 4096, 1024, 1, 1, 261000));
+    test_cases.emplace_back(new test_top_k_cells(20000,  512,  1024, 7, 2, 18000));
+    test_cases.emplace_back(new test_top_k_cells(5632,   5120, 1024, 64, 1, 4000));
+    test_cases.emplace_back(new test_top_k_cells(6144,   4096, 1024, 512, 1, 3000));
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
@@ -15816,6 +16153,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 33024, 4, 1, 1 }, 2051, true));
 
     // rows that CUDA processes in several chunks (bitonic, radix)
+    // long rows (persistent radix select): inkling2 decode / batched decode / prefill widths and k, ties, odd widths
+    for (int k : {512, 1024, 2048, 4096}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 262144, 1, 1, 1 }, k));
+    }
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 131072, 8, 1, 1 }, 2048));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 65536, 37, 1, 1 }, 1024));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 98309, 2, 1, 1 }, 1000));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 262144, 3, 1, 1 }, 4096, true));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 16384, 5, 1, 1 }, 16384));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 500,  40000, 1, 1 }, 16));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1100, 33000, 1, 1 }, 16));
 
@@ -16292,12 +16638,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nb : {1, 4}) {
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 4096, nb, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, false, 512));
     }
-    // inkling2 sparse attention: top-k far cells plus the near window, the vec kernel reads the listed cells only
+    // inkling2 sparse attention: per query cell lists (top-k far cells plus the near window), with and without whole
+    // steps of 128 entries
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q3_0}) {
         for (int64_t nb : {1, 7}) {
-            test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 4096, nb, 2, 1025, false, true, type, 0.0f, false, false, 1536));
+            for (int64_t n_cells : {1536, 1100}) {
+                for (bool with_mask : {true, false}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_cells(128, 2, 3, 4096, nb, 2, 1025, type, n_cells, with_mask));
+                }
+            }
         }
     }
+    test_cases.emplace_back(new test_flash_attn_ext_cells(128, 8, 3, 16384, 1, 1, 1025, GGML_TYPE_Q3_0, 3072, false));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(256, 2, 3, 768, 65, 2, 17));
     for (int64_t hs : {128, 256}) {
         for (int64_t nb : {1, 7, 65}) {
@@ -16909,10 +17261,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    // inkling2: 4 heads of 64, f16 keys, decode and prefill, two streams
-    for (int64_t nb : {1, 5, 64}) {
-        test_cases.emplace_back(new test_lightning_indexer(64, 4, 1088, nb, 2, 2, GGML_TYPE_F16));
+    // inkling2: 4 heads of 64, f16 / f32 keys, decode and prefill, two streams
+    for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        for (int64_t nb : {1, 5, 64}) {
+            test_cases.emplace_back(new test_lightning_indexer(64, 4, 1088, nb, 2, 2, type_K));
+        }
     }
+    test_cases.emplace_back(new test_lightning_indexer(64, 4, 65536 + 136, 1, 1, 1, GGML_TYPE_F16));
 
     return test_cases;
 }
