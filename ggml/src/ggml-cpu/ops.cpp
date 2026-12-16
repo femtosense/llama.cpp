@@ -12455,6 +12455,90 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+// sparse attention with a near window (inkling2), from the positions of the cache cells on the device
+//   cell_pos F32 [n_kv, 1, 1, n_stream]: the position of each cell, negative for an empty cell
+//   q_pos    F32 [n_tps, 1, 1, n_stream]: the position of each query
+
+// near cells: dst I32 [n_near, n_tps, 1, n_stream], entry d is the cell at distance d from the query, -1 if none.
+// Of the cells that share a distance the highest one is near, the others are far cells (see far mask).
+static void ggml_compute_forward_near_cells(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * cell_pos = dst->src[0];
+    const ggml_tensor * q_pos    = dst->src[1];
+
+    GGML_ASSERT(cell_pos->type == GGML_TYPE_F32 && q_pos->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[1] == q_pos->ne[0] && dst->ne[3] == q_pos->ne[3] && cell_pos->ne[3] == dst->ne[3]);
+
+    const int64_t n_kv   = cell_pos->ne[0];
+    const int64_t n_near = dst->ne[0];
+    const int64_t n_tps  = dst->ne[1];
+    const int64_t n_rows = n_tps*dst->ne[3];
+
+    for (int64_t ir = params->ith; ir < n_rows; ir += params->nth) {
+        const int64_t it = ir % n_tps;
+        const int64_t is = ir / n_tps;
+
+        const float   q    = *(const float *) ((const char *) q_pos->data + it*q_pos->nb[0] + is*q_pos->nb[3]);
+        const char  * cp   = (const char *) cell_pos->data + is*cell_pos->nb[3];
+        int32_t     * near = (int32_t *) dst->data + ir*n_near;
+
+        std::fill(near, near + n_near, -1);
+        for (int64_t j = 0; j < n_kv; ++j) {
+            const float p = *(const float *) (cp + j*cell_pos->nb[0]);
+            if (p < 0.0f || p > q) {
+                continue;
+            }
+            const int64_t d = (int64_t) (q - p);
+            if (d < n_near) {
+                near[d] = (int32_t) j;
+            }
+        }
+    }
+}
+
+// far mask: dst F16 [n_kv, n_tps, 1, n_stream], 0 for the visible cells that are not in the near list of the query
+// (src[2], see near cells), -inf elsewhere
+static void ggml_compute_forward_far_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * cell_pos = dst->src[0];
+    const ggml_tensor * q_pos    = dst->src[1];
+    const ggml_tensor * near     = dst->src[2];
+
+    GGML_ASSERT(cell_pos->type == GGML_TYPE_F32 && q_pos->type == GGML_TYPE_F32 && near->type == GGML_TYPE_I32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F16 && ggml_is_contiguous(dst) && ggml_is_contiguous(near));
+    GGML_ASSERT(dst->ne[0] == cell_pos->ne[0] && dst->ne[1] == q_pos->ne[0] && near->ne[1] == dst->ne[1] && near->ne[3] == dst->ne[3]);
+
+    const int64_t n_kv   = dst->ne[0];
+    const int64_t n_near = near->ne[0];
+    const int64_t n_tps  = dst->ne[1];
+    const int64_t n_rows = n_tps*dst->ne[3];
+
+    const ggml_fp16_t keep = GGML_CPU_FP32_TO_FP16(0.0f);
+    const ggml_fp16_t drop = GGML_CPU_FP32_TO_FP16(-INFINITY);
+
+    for (int64_t ir = params->ith; ir < n_rows; ir += params->nth) {
+        const int64_t it = ir % n_tps;
+        const int64_t is = ir / n_tps;
+
+        const float     q     = *(const float *) ((const char *) q_pos->data + it*q_pos->nb[0] + is*q_pos->nb[3]);
+        const char    * cp    = (const char *) cell_pos->data + is*cell_pos->nb[3];
+        const int32_t * nrow  = (const int32_t *) near->data + ir*n_near;
+        ggml_fp16_t   * mrow  = (ggml_fp16_t *) dst->data + ir*n_kv;
+
+        for (int64_t j = 0; j < n_kv; ++j) {
+            const float p = *(const float *) (cp + j*cell_pos->nb[0]);
+            bool far = p >= 0.0f && p <= q;
+            if (far) {
+                const int64_t d = (int64_t) (q - p);
+                far = d >= n_near || nrow[d] != j;
+            }
+            mrow[j] = far ? keep : drop;
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12463,6 +12547,8 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_near_cells", ggml_compute_forward_near_cells     },
+    { "ggml_internal_far_mask",   ggml_compute_forward_far_mask       },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
