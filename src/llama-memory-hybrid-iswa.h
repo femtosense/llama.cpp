@@ -41,7 +41,9 @@ public:
     const layer_filter_cb & filter_attn = nullptr,
     const layer_filter_cb & filter_recr = nullptr,
                 ggml_type   type_k_swa  = GGML_TYPE_COUNT,
-                ggml_type   type_v_swa  = GGML_TYPE_COUNT);
+                ggml_type   type_v_swa  = GGML_TYPE_COUNT,
+                            /* the lightning indexer key cache of these full-attention layers, if given (inkling2) */
+    const layer_filter_cb & filter_lid  = nullptr);
 
     ~llama_memory_hybrid_iswa() = default;
 
@@ -84,12 +86,20 @@ public:
 
     llama_kv_cache_iswa * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
+    llama_kv_cache * get_mem_lid() const; // nullptr without indexers
 
 private:
     const llama_hparams & hparams;
 
+    // the indexer key cache holds one key head of indexer_head_size per layer, so it needs its own hparams:
+    // llama_kv_cache keeps a reference to what it is given
+    llama_hparams hparams_lid;
+
     const std::unique_ptr<llama_kv_cache_iswa> mem_attn;
     const std::unique_ptr<llama_memory_recurrent> mem_recr;
+
+    // a side buffer over the non-SWA attention cells: same size, streams and slots, so cell j is one token in both
+    const std::unique_ptr<llama_kv_cache> mem_lid;
 };
 
 class llama_memory_hybrid_iswa_context : public llama_memory_context_i {
@@ -113,6 +123,7 @@ public:
            llama_memory_hybrid_iswa * mem,
                     slot_info_vec_t   sinfos_base,
                     slot_info_vec_t   sinfos_swa,
+                    slot_info_vec_t   sinfos_lid,
           std::vector<llama_ubatch>   ubatches);
 
     ~llama_memory_hybrid_iswa_context() = default;
@@ -129,6 +140,7 @@ public:
 
     const llama_kv_cache_iswa_context * get_attn() const;
     const llama_memory_recurrent_context * get_recr() const;
+    const llama_kv_cache_context * get_lid() const; // nullptr without indexers
 
 private:
     // the index of the next ubatch to process
@@ -138,6 +150,7 @@ private:
 
     const llama_memory_context_ptr ctx_attn;
     const llama_memory_context_ptr ctx_recr;
+    const llama_memory_context_ptr ctx_lid;
 
     const llama_memory_status status;
 };

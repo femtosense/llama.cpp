@@ -840,6 +840,12 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
+    // sparse attention of the full-attention layers (inkling2 lightning indexer), only with an indexer key cache
+    // a query sees the cells at a distance below extent (near) and the top-k of the farther ones by indexer score
+    ggml_tensor * self_k_idxs_lid = nullptr; // I64 [n_batch]
+    ggml_tensor * self_far_mask   = nullptr; // F16 [n_kv,   n_batch/n_stream, 1, n_stream], 0 for the far cells
+    ggml_tensor * self_near_cells = nullptr; // I32 [extent, n_batch/n_stream, 1, n_stream], -1 padded
+
     const uint32_t extent;
     const uint32_t extent_swa;
 
@@ -1583,7 +1589,11 @@ struct llm_graph_context {
             ggml_tensor * bias, // [n_bins, n_head_q, n_tokens] or [n_kv, n_tokens, n_head_kv, n_stream]
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            // sparse attention of a full-attention layer: the lightning indexer queries, new keys and head weights
+            ggml_tensor * idx_q = nullptr, // [n_embd_idx, n_head_idx, n_tokens]
+            ggml_tensor * idx_k = nullptr, // [n_embd_idx, n_tokens]
+            ggml_tensor * idx_w = nullptr) const; // [n_head_idx, n_tokens], prescaled
 
     //
     // pooling

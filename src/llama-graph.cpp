@@ -1491,6 +1491,15 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
     }
 
+    if (self_k_idxs_lid && self_k_idxs_lid->buffer) {
+        mctx->get_lid()->set_input_k_idxs(self_k_idxs_lid, ubatch);
+    }
+
+    if (self_far_mask && self_far_mask->buffer) {
+        GGML_ASSERT(self_near_cells->buffer);
+        attn_ctx->get_base()->set_input_near_far(self_far_mask, self_near_cells, ubatch, extent);
+    }
+
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         attn_ctx->get_swa()->set_input_k_idxs(inp_attn->self_k_idxs_swa, ubatch);
@@ -1550,6 +1559,14 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+
+    // the sparse inputs exist exactly when there is an indexer key cache
+    res &= (self_far_mask != nullptr) == (mctx->get_lid() != nullptr);
+    if (self_far_mask) {
+        res &= self_k_idxs_lid->ne[0] == params.ubatch.n_tokens;
+        res &= can_reuse_kq_mask(self_far_mask, attn_ctx->get_base(), params.ubatch, params.cparams);
+        res &= self_near_cells->ne[1] == self_far_mask->ne[1] && self_near_cells->ne[3] == self_far_mask->ne[3];
+    }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -3794,7 +3811,8 @@ static ggml_tensor * build_attn_iswa_impl(
             float     kq_scale,
             int       il,
         ggml_tensor * bias = nullptr,
-        ggml_tensor * bias_idxs = nullptr) {
+        ggml_tensor * bias_idxs = nullptr,
+            int64_t   n_kv_max = 0) {
     ggml_context * ctx0 = gctx.ctx0;
     ggml_cgraph  * gf   = gctx.gf;
 
@@ -3860,7 +3878,7 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
+    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, n_kv_max, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     gctx.cb(cur, "kqv_out", il);
 
@@ -4534,6 +4552,22 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
     ggml_set_input(inp->self_rel_pos_swa);
     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
 
+    if (const auto * lid_ctx = mctx_cur->get_lid()) {
+        // the indexer cache has the cells of the base cache, so its masks are shaped like the base KQ mask
+        const int64_t n_kv     = attn_ctx->get_base()->get_n_kv();
+        const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+
+        inp->self_k_idxs_lid = lid_ctx->build_input_k_idxs(ctx0, ubatch);
+
+        inp->self_far_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, n_kv, ubatch.n_tokens/n_stream, 1, n_stream);
+        ggml_set_input(inp->self_far_mask);
+        ggml_set_name(inp->self_far_mask, "attn_inp_far_mask");
+
+        inp->self_near_cells = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, extent, ubatch.n_tokens/n_stream, 1, n_stream);
+        ggml_set_input(inp->self_near_cells);
+        ggml_set_name(inp->self_near_cells, "attn_inp_near_cells");
+    }
+
     return (llm_graph_input_mem_hybrid_iswa_rel *) res->add_input(std::move(inp));
 }
 
@@ -4547,7 +4581,10 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * bias,
         ggml_tensor * sinks,
             float     kq_scale,
-            int       il) const {
+            int       il,
+        ggml_tensor * idx_q,
+        ggml_tensor * idx_k,
+        ggml_tensor * idx_w) const {
     const bool is_swa = hparams.is_swa(il);
 
     auto * inp_attn = inp->get_attn();
@@ -4557,8 +4594,43 @@ ggml_tensor * llm_graph_context::build_attn(
     GGML_ASSERT(attn_mask.rows == nullptr);
     ggml_tensor * bias_idxs = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
 
-    return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, attn_mask.raw, nullptr,
-            sinks, nullptr, kq_scale, il, bias, bias_idxs);
+    ggml_tensor * kq_mask  = attn_mask.raw;
+    int64_t       n_kv_max = 0;
+
+    if (idx_q) {
+        GGML_ASSERT(!is_swa && idx_k && idx_w && inp->self_far_mask);
+
+        const auto * mctx_lid = inp->mctx->get_lid();
+
+        // the indexer keys go to their own cache, in the cells of the K/V of the same tokens
+        ggml_build_forward_expand(gf, mctx_lid->cpy_k(ctx0, ggml_reshape_3d(ctx0, idx_k, idx_k->ne[0], 1, idx_k->ne[1]),
+                    inp->self_k_idxs_lid, il));
+
+        ggml_tensor * keys = mctx_lid->get_k(ctx0, il); // [n_embd_idx, 1, n_kv, n_stream]
+
+        const int64_t n_stream = keys->ne[3];
+        const int64_t n_kv     = keys->ne[2];
+
+        idx_q = ggml_reshape_4d(ctx0, idx_q, idx_q->ne[0], idx_q->ne[1], idx_q->ne[2]/n_stream, n_stream);
+        idx_w = ggml_reshape_4d(ctx0, idx_w, idx_w->ne[0], idx_w->ne[1]/n_stream, 1, n_stream);
+
+        // scores of the far cells only, the near window is always attended
+        ggml_tensor * score = ggml_lightning_indexer(ctx0, idx_q, keys, idx_w, inp->self_far_mask);
+        cb(score, "indexer_score", il);
+
+        // with fewer far cells than k some picks are masked cells: top_k_mask keeps them masked
+        const int64_t n_top = std::min<int64_t>(hparams.indexer_top_k, n_kv);
+        ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top);
+        cb(top_k, "top_k", il);
+
+        kq_mask = ggml_top_k_mask(ctx0, kq_mask, top_k, nullptr, nullptr, inp->self_near_cells);
+        cb(kq_mask, "kq_mask_sparse", il);
+
+        n_kv_max = std::min<int64_t>(n_kv, n_top + inp->self_near_cells->ne[0]);
+    }
+
+    return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, nullptr,
+            sinks, nullptr, kq_scale, il, bias, bias_idxs, n_kv_max);
 }
 
 void llm_graph_context::build_dense_out(
