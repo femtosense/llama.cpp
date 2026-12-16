@@ -1455,6 +1455,10 @@ void launch_fattn(
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
         GGML_ASSERT(n_kv_max_query > 0);
         n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
+        // the vec kernel (indexed bias) reads the lists in whole steps of FATTN_KQ_STRIDE cells, the padding is -1
+        if (bias_indexed) {
+            n_kv_max = std::min<int64_t>(K->ne[1], GGML_PAD(int64_t(n_kv_max), FATTN_KQ_STRIDE));
+        }
 
         n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
 

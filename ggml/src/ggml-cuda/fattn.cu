@@ -192,6 +192,32 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 }
 #endif // GGML_USE_HIP
 
+bool ggml_cuda_flash_attn_ext_vec_shall_use_sparse(const ggml_tensor * dst) {
+#ifdef GGML_USE_MUSA
+    GGML_UNUSED(dst);
+    return false;
+#else
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    float max_bias      = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    const int64_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+
+    // with the indexed bias (inkling2) each block of the vec kernel is one query: its own list of the finite mask cells,
+    // worth the compaction once the list is at most half of the cache. The tile kernel (f16 K/V batches) stays dense.
+    return ggml_flash_attn_ext_bias_is_indexed(dst) && dst->src[5] == nullptr && mask != nullptr &&
+        mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
+        Q->ne[0] == 128 && V->ne[0] == 128 && max_bias == 0.0f && logit_softcap == 0.0f &&
+        K->ne[1] % FATTN_KQ_STRIDE == 0 && n_kv_max > 0 && 2*n_kv_max <= K->ne[1];
+#endif // GGML_USE_MUSA
+}
+
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
 #ifdef GGML_USE_MUSA
     GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);

@@ -16292,6 +16292,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nb : {1, 4}) {
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 4096, nb, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, false, 512));
     }
+    // inkling2 sparse attention: top-k far cells plus the near window, the vec kernel reads the listed cells only
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q3_0}) {
+        for (int64_t nb : {1, 7}) {
+            test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 4096, nb, 2, 1025, false, true, type, 0.0f, false, false, 1536));
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(256, 2, 3, 768, 65, 2, 17));
     for (int64_t hs : {128, 256}) {
         for (int64_t nb : {1, 7, 65}) {
@@ -16901,6 +16907,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
         }
+    }
+
+    // inkling2: 4 heads of 64, f16 keys, decode and prefill, two streams
+    for (int64_t nb : {1, 5, 64}) {
+        test_cases.emplace_back(new test_lightning_indexer(64, 4, 1088, nb, 2, 2, GGML_TYPE_F16));
     }
 
     return test_cases;
