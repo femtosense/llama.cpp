@@ -88,6 +88,13 @@ public:
     llama_memory_recurrent * get_mem_recr() const;
     llama_kv_cache * get_mem_lid() const; // nullptr without indexers
 
+    // the positions of the indexer cells on the device, F32 [size, n_stream], negative for an empty cell; nullptr
+    // without indexers or with several sequences per stream. A ubatch writes the positions of its cells (graph), any
+    // other change of the cells marks them dirty: the next graph uploads them all, get_cell_pos_all clears the mark.
+    ggml_tensor * get_cell_pos() const;
+    bool get_cell_pos_dirty() const;
+    void get_cell_pos_all(float * dst) const; // [size, n_stream]
+
 private:
     const llama_hparams & hparams;
 
@@ -100,6 +107,10 @@ private:
 
     // a side buffer over the non-SWA attention cells: same size, streams and slots, so cell j is one token in both
     const std::unique_ptr<llama_kv_cache> mem_lid;
+
+    llama_memory_bufs cell_pos_bufs;
+    ggml_tensor *     cell_pos = nullptr;
+    mutable bool      cell_pos_dirty = true;
 };
 
 class llama_memory_hybrid_iswa_context : public llama_memory_context_i {
@@ -142,7 +153,11 @@ public:
     const llama_memory_recurrent_context * get_recr() const;
     const llama_kv_cache_context * get_lid() const; // nullptr without indexers
 
+    const llama_memory_hybrid_iswa * get_mem() const; // nullptr for an init failure
+
 private:
+    const llama_memory_hybrid_iswa * mem = nullptr;
+
     // the index of the next ubatch to process
     size_t i_next = 0;
 

@@ -90,7 +90,32 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
             model, no_alloc, hparams_lid, GGML_TYPE_F16, GGML_TYPE_F16, v_trans, offload, unified,
             size, n_seq_max, 0, LLAMA_SWA_TYPE_NONE,
             nullptr, filter_lid, nullptr, nullptr, "lid_");
-    }()) {}
+    }()),
+    cell_pos_bufs(no_alloc) {
+    // the positions of the indexer cells on the device: the sparse attention computes its far mask and near window
+    // from them (see llm_graph_input_mem_hybrid_iswa_rel), with one sequence per stream
+    if (mem_lid && mem_lid->get_n_stream() == n_seq_max) {
+        const auto layer_ids = mem_lid->get_layer_ids();
+        GGML_ASSERT(!layer_ids.empty());
+
+        ggml_backend_buffer_t buf_k = mem_lid->get_k_storage(layer_ids[0])->buffer;
+        ggml_backend_buffer_type_t buft = buf_k ? ggml_backend_buffer_get_type(buf_k) : ggml_backend_cpu_buffer_type();
+
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+        if (!ctx) {
+            throw std::runtime_error("failed to create ggml context for the indexer cell positions");
+        }
+        cell_pos = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, mem_lid->get_size(), mem_lid->get_n_stream());
+        ggml_set_name(cell_pos, "cache_lid_pos");
+
+        cell_pos_bufs.emplace(std::move(ctx), buft, "indexer cell positions");
+    }
+}
 
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     do {
@@ -167,7 +192,14 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_full() {
 }
 
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_update(llama_context * lctx, bool optimize) {
-    return std::make_unique<llama_memory_hybrid_iswa_context>(this, lctx, optimize);
+    auto res = std::make_unique<llama_memory_hybrid_iswa_context>(this, lctx, optimize);
+
+    // a shift, a defrag or a stream copy moves the cells
+    if (res->get_status() == LLAMA_MEMORY_STATUS_SUCCESS) {
+        cell_pos_dirty = true;
+    }
+
+    return res;
 }
 
 bool llama_memory_hybrid_iswa::get_can_shift() const {
@@ -176,6 +208,7 @@ bool llama_memory_hybrid_iswa::get_can_shift() const {
 }
 
 void llama_memory_hybrid_iswa::clear(bool data) {
+    cell_pos_dirty = true;
     mem_attn->clear(data);
     mem_recr->clear(data);
     if (mem_lid) {
@@ -189,6 +222,7 @@ bool llama_memory_hybrid_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_p
     if (!mem_recr->seq_rm(seq_id, p0, p1)) {
         return false;
     }
+    cell_pos_dirty = true;
     if (mem_lid) {
         mem_lid->seq_rm(seq_id, p0, p1);
     }
@@ -196,6 +230,7 @@ bool llama_memory_hybrid_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_p
 }
 
 void llama_memory_hybrid_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    cell_pos_dirty = true;
     mem_attn->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     mem_recr->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     if (mem_lid) {
@@ -204,6 +239,7 @@ void llama_memory_hybrid_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_
 }
 
 void llama_memory_hybrid_iswa::seq_keep(llama_seq_id seq_id) {
+    cell_pos_dirty = true;
     mem_attn->seq_keep(seq_id);
     mem_recr->seq_keep(seq_id);
     if (mem_lid) {
@@ -212,6 +248,7 @@ void llama_memory_hybrid_iswa::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_memory_hybrid_iswa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    cell_pos_dirty = true;
     mem_attn->seq_add(seq_id, p0, p1, shift);
     mem_recr->seq_add(seq_id, p0, p1, shift);
     if (mem_lid) {
@@ -220,6 +257,7 @@ void llama_memory_hybrid_iswa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_
 }
 
 void llama_memory_hybrid_iswa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    cell_pos_dirty = true;
     mem_attn->seq_div(seq_id, p0, p1, d);
     mem_recr->seq_div(seq_id, p0, p1, d);
     if (mem_lid) {
@@ -242,6 +280,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_iswa::memory_br
     for (const auto & buft_size : mem_recr->memory_breakdown()) {
         mb[buft_size.first] += buft_size.second;
     }
+    for (const auto & buft_size : cell_pos_bufs.memory_breakdown()) {
+        mb[buft_size.first] += buft_size.second;
+    }
     if (mem_lid) {
         for (const auto & buft_size : mem_lid->memory_breakdown()) {
             mb[buft_size.first] += buft_size.second;
@@ -261,6 +302,8 @@ void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id s
 }
 
 void llama_memory_hybrid_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    cell_pos_dirty = true;
+
     if (!mem_lid) {
         mem_attn->state_read(io, seq_id, flags);
         mem_recr->state_read(io, seq_id, flags);
@@ -302,6 +345,29 @@ llama_kv_cache * llama_memory_hybrid_iswa::get_mem_lid() const {
     return mem_lid.get();
 }
 
+ggml_tensor * llama_memory_hybrid_iswa::get_cell_pos() const {
+    return cell_pos;
+}
+
+bool llama_memory_hybrid_iswa::get_cell_pos_dirty() const {
+    return cell_pos_dirty;
+}
+
+void llama_memory_hybrid_iswa::get_cell_pos_all(float * dst) const {
+    GGML_ASSERT(cell_pos);
+
+    cell_pos_dirty = false;
+
+    const uint32_t size = mem_lid->get_size();
+    for (uint32_t s = 0; s < mem_lid->get_n_stream(); ++s) {
+        // one sequence per stream
+        const auto & cells = mem_lid->get_cells(s);
+        for (uint32_t j = 0; j < size; ++j) {
+            dst[s*size + j] = cells.is_empty(j) || !cells.seq_has(j, s) ? -1.0f : (float) cells.pos_get(j);
+        }
+    }
+}
+
 //
 // llama_memory_hybrid_iswa_context
 //
@@ -309,6 +375,7 @@ llama_kv_cache * llama_memory_hybrid_iswa::get_mem_lid() const {
 llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(llama_memory_status status) : status(status) {}
 
 llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(llama_memory_hybrid_iswa * mem) :
+    mem(mem),
     ctx_attn(mem->get_mem_attn()->init_full()),
     ctx_recr(mem->get_mem_recr()->init_full()),
     ctx_lid (mem->get_mem_lid() ? mem->get_mem_lid()->init_full() : nullptr),
@@ -319,6 +386,7 @@ llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(
         llama_memory_hybrid_iswa * mem,
                    llama_context * lctx,
                             bool   optimize) :
+    mem(mem),
     ctx_attn(mem->get_mem_attn()->init_update(lctx, optimize)),
     ctx_recr(mem->get_mem_recr()->init_update(lctx, optimize)),
     // the update applies pending stream copies of a seq_cp to the indexer keys as well
@@ -333,6 +401,7 @@ llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(
                     slot_info_vec_t   sinfos_swa,
                     slot_info_vec_t   sinfos_lid,
           std::vector<llama_ubatch>   ubatches) :
+    mem(mem),
     ubatches(std::move(ubatches)),
     // note: here we copy the ubatches. not sure if this is ideal
     ctx_attn(new llama_kv_cache_iswa_context(mem->get_mem_attn(), std::move(sinfos_base), std::move(sinfos_swa), this->ubatches)),
@@ -386,6 +455,10 @@ const llama_kv_cache_iswa_context * llama_memory_hybrid_iswa_context::get_attn()
 
 const llama_memory_recurrent_context * llama_memory_hybrid_iswa_context::get_recr() const {
     return static_cast<const llama_memory_recurrent_context *>(ctx_recr.get());
+}
+
+const llama_memory_hybrid_iswa * llama_memory_hybrid_iswa_context::get_mem() const {
+    return mem;
 }
 
 const llama_kv_cache_context * llama_memory_hybrid_iswa_context::get_lid() const {

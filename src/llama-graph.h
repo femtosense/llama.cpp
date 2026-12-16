@@ -50,6 +50,7 @@ enum llm_graph_type {
 enum llm_fused_op {
     LLM_FUSED_OP_FLASH_ATTN,
     LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
+    LLM_FUSED_OP_FLASH_ATTN_CELLS,
     LLM_FUSED_OP_DSV4_HC_PRE,
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
@@ -846,6 +847,16 @@ public:
     ggml_tensor * self_far_mask   = nullptr; // F16 [n_kv,   n_batch/n_stream, 1, n_stream], 0 for the far cells
     ggml_tensor * self_near_cells = nullptr; // I32 [extent, n_batch/n_stream, 1, n_stream], -1 padded
 
+    // with the cell positions on the device (llama_memory_hybrid_iswa::get_cell_pos) the far mask and the near
+    // window are computed on the device instead, and a decode step attends to cell lists: no input of n_kv width
+    ggml_tensor * self_pos_lid      = nullptr; // F32 [1, n_batch], the positions of the tokens
+    ggml_tensor * self_cell_pos_all = nullptr; // F32 [1, size*n_stream_cache], all positions, when they are dirty
+    ggml_tensor * self_cell_bins    = nullptr; // I32 [top_k + extent, n_batch], the bias bin of each list entry
+
+    // built by the first indexer layer of the graph, shared by the others
+    ggml_tensor * dev_near_cells = nullptr; // I32 [extent, n_batch/n_stream, 1, n_stream], cell at distance d or -1
+    ggml_tensor * dev_far_mask   = nullptr; // F16 [n_kv,   n_batch/n_stream, 1, n_stream]
+
     const uint32_t extent;
     const uint32_t extent_swa;
 
@@ -1381,7 +1392,17 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+            ggml_tensor * cells   = nullptr) const; // [n_cells, n_tokens/n_stream, 1, n_stream], see ggml_flash_attn_ext_set_cells
+
+    // the cells that ggml_top_k_mask(mask, top_k, score, nullptr, extra) keeps, as one list per row for
+    // ggml_flash_attn_ext_set_cells: the picks in ascending order (-1 where the score is -inf), then the extra cells
+    // (-1 padded). The picks and the extra cells of a row must not overlap.
+    ggml_tensor * build_top_k_cells(
+            ggml_tensor * top_k,  // [n_top,   ne1, ne2, ne3] I32
+            ggml_tensor * score,  // [n_kv,    ne1, ne2, ne3] F32
+            ggml_tensor * extra,  // [n_extra, ne1, ne2, ne3] I32
+                int64_t   n_kv) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
