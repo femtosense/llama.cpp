@@ -136,6 +136,12 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_flash_attn_cells_probe = {
+    /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN_CELLS,
+    /*.name             =*/ "Flash Attention over cell lists",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
     /*.name             =*/ "fused DeepSeek V4 HC pre",
@@ -380,6 +386,15 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
         }
+    }
+
+    // resolved after flash attention, see resolve_fused_ops(); the fallback is the top-k mask over the whole cache
+    {
+        cparams.fused_fa_cells = false;
+
+        const char * LLAMA_FA_CELLS_DISABLE = getenv("LLAMA_FA_CELLS_DISABLE");
+        const bool has_cells = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+        cparams.auto_ffac = has_cells && hparams.indexer_top_k > 0 && !(LLAMA_FA_CELLS_DISABLE && atoi(LLAMA_FA_CELLS_DISABLE) != 0);
     }
 
     // initialized later
@@ -719,6 +734,12 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
+    }
+
+    if (cparams.auto_ffac) {
+        cparams.fused_fa_cells = cparams.flash_attn;
+        resolve(llm_fused_op_flash_attn_cells_probe, cparams.fused_fa_cells);
+        cparams.auto_ffac = false;
     }
 
     if (cparams.auto_fhc) {

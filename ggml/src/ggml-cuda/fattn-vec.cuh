@@ -16,7 +16,10 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows> // D == head size
+// use_cells: each block (one query) reads only the K/V rows of its cell list (ggml_flash_attn_ext_set_cells, ne11 cells per
+// query, passed as KV_rows_ptr), the optional mask is read at the listed cell, the indexed bias by list entry.
+// Needs bias_indexed, ncols == 1.
+template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows, bool use_cells = false> // D == head size
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec(
         const float2 * Q_ptr,
@@ -113,7 +116,8 @@ static __global__ void flash_attn_ext_vec(
     K += s13*sequence + s12*(head / gqa_ratio);
     V += s23*sequence + s22*(head / gqa_ratio);
 
-    const half * maskh  = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head % ne32) + s31*ic0 : nullptr;
+    // the mask is optional with cell lists
+    const half * maskh  = mask ? mask + s33*(sequence % ne33) + s32*(head % ne32) + s31*ic0 : nullptr;
 
     const float slope = get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
 
@@ -271,16 +275,29 @@ static __global__ void flash_attn_ext_vec(
 #endif // V_DOT2_F32_F16_AVAILABLE
     }
 
-    const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
-    const int32_t * rows = use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
-    if constexpr (!use_kv_rows) {
+    static_assert(!use_cells || (bias_indexed && ncols == 1 && !use_kv_rows), "the cell variant reads the indexed bias of one query");
+    constexpr bool use_rows = use_kv_rows || use_cells;
+
+    const int k_VKQ_max = KV_max && !use_cells ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+    const int32_t * GGML_CUDA_RESTRICT rows = use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 :
+                                              use_cells   ? KV_rows_ptr + (int64_t(sequence)*int(ne01.z) + ic0)*ne11 : nullptr;
+    const half * mask_row = maskh;
+    if constexpr (!use_rows) {
         K += blockIdx.y*nthreads * s11;
         V += blockIdx.y*nthreads * s21;
     }
-    maskh += blockIdx.y*nthreads;
+    maskh += mask ? blockIdx.y*nthreads : 0;
     for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
              // Increment pointers after each loop:
-             K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
+             K += use_rows ? 0 : gridDim.y*nthreads*s11, V += use_rows ? 0 : gridDim.y*nthreads*s21, maskh += mask ? gridDim.y*nthreads : 0) {
+
+        // with row lists each lane loads the row of one entry of its warp, the K and V loops get them by shuffles.
+        // the cell lists need not fill whole steps of nthreads entries: the entries past ne11 are -1
+        int row_lane = 0;
+        if constexpr (use_rows) {
+            const int i = k_VKQ_0 + threadIdx.y*WARP_SIZE + threadIdx.x;
+            row_lane = !use_cells || i < ne11 ? rows[i] : -1;
+        }
 
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
@@ -294,7 +311,11 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
-            const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;
+            const char * K_row = K + i_KQ*s11;
+            if constexpr (use_rows) {
+                const int row = ggml_cuda_shfl(row_lane, (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0, WARP_SIZE);
+                K_row = K + int64_t(max(row, 0))*s11;
+            }
 
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
@@ -321,7 +342,13 @@ static __global__ void flash_attn_ext_vec(
 
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
-            if constexpr (bias_indexed) {
+            if constexpr (use_cells) {
+                // the -1 entries are masked, the mask is read at the cell and the bias by list entry
+                const int c = row_lane;
+                const float m = c >= 0 ? head_bias.add(mask_row ? __half2float(mask_row[c]) : 0.0f, ic0 + j, k_VKQ_0 + tid) : -INFINITY;
+                KQ_reg[j] += slope*m;
+                KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
+            } else if constexpr (bias_indexed) {
                 const int k = k_VKQ_0 + tid;
                 const float m = head_bias.add(__half2float(maskh[j*ne11 + tid]), ic0 + j, k);
                 KQ_reg[j] += slope*m;
@@ -358,7 +385,11 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
-            const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
+            const char * V_row = V + k*s21;
+            if constexpr (use_rows) {
+                const int row = ggml_cuda_shfl(row_lane, k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V), WARP_SIZE);
+                V_row = V + int64_t(max(row, 0))*s21;
+            }
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
             half2 KQ_k[ncols];
@@ -585,6 +616,12 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
                                        : flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, false>;
         }
     }
+    if constexpr (cols_per_block == 1 && D == 128 && !use_logit_softcap) {
+        if (ggml_flash_attn_ext_get_cells(dst)) {
+            fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, false, true>;
+        }
+    }
+    GGML_ASSERT(!ggml_flash_attn_ext_get_cells(dst) || (D == 128 && cols_per_block == 1 && !use_logit_softcap));
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;

@@ -2156,6 +2156,58 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
+void llama_kv_cache::set_input_near_far(ggml_tensor * far_mask, ggml_tensor * near_cells, const llama_ubatch * ubatch, uint32_t extent) const {
+    GGML_ASSERT(far_mask->type == GGML_TYPE_F16 && near_cells->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_backend_buffer_is_host(far_mask->buffer) && ggml_backend_buffer_is_host(near_cells->buffer));
+    GGML_ASSERT(ggml_nrows(far_mask) == ubatch->n_tokens && ggml_nrows(near_cells) == ubatch->n_tokens);
+
+    const int64_t n_kv   = far_mask->ne[0];
+    const int64_t n_near = near_cells->ne[0];
+
+    const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t drop = ggml_fp32_to_fp16(-INFINITY);
+
+    std::vector<std::pair<int64_t, int32_t>> cand; // (distance, cell) of the near window
+
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        const llama_pos    p1     = ubatch->pos[i];
+        const auto & cells = v_cells.at(seq_to_stream.at(seq_id));
+
+        ggml_fp16_t * far  = (ggml_fp16_t *) far_mask->data   + i*n_kv;
+        int32_t     * near = (int32_t     *) near_cells->data + i*n_near;
+
+        cand.clear();
+        for (int64_t j = 0; j < n_kv; ++j) {
+            far[j] = drop;
+            if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
+                continue;
+            }
+            const int64_t distance = int64_t(p1) - cells.pos_get(j);
+            if (distance >= (int64_t) extent) {
+                far[j] = keep;
+            } else if (distance >= 0) {
+                cand.emplace_back(distance, j);
+            }
+        }
+
+        // cells that share a position (images) can overflow the near list: the nearest stay near,
+        // the indexer scores the others as far cells
+        if ((int64_t) cand.size() > n_near) {
+            std::nth_element(cand.begin(), cand.begin() + n_near, cand.end());
+            for (size_t c = n_near; c < cand.size(); ++c) {
+                far[cand[c].second] = keep;
+            }
+            cand.resize(n_near);
+        }
+
+        for (size_t c = 0; c < cand.size(); ++c) {
+            near[c] = cand[c].second;
+        }
+        std::fill(near + cand.size(), near + n_near, -1);
+    }
+}
+
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 
@@ -3287,6 +3339,10 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     kv->set_input_relative_pos(dst, ubatch, extent);
+}
+
+void llama_kv_cache_context::set_input_near_far(ggml_tensor * far_mask, ggml_tensor * near_cells, const llama_ubatch * ubatch, uint32_t extent) const {
+    kv->set_input_near_far(far_mask, near_cells, ubatch, extent);
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {

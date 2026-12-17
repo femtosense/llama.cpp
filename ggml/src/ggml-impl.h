@@ -130,6 +130,15 @@ static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor 
     return a->src[7] != NULL;
 }
 
+// see ggml_flash_attn_ext_set_cells
+static inline const struct ggml_tensor * ggml_flash_attn_ext_get_cells(const struct ggml_tensor * a) {
+    if (a->op != GGML_OP_FLASH_ATTN_EXT) {
+        return NULL;
+    }
+
+    return a->src[8];
+}
+
 static inline float ggml_compute_softplus_f32(float input) {
     return (input > 20.0f) ? input : log1pf(expf(input));
 }

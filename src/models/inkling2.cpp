@@ -52,6 +52,17 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
         throw std::runtime_error("inkling2: invalid logarithmic scale");
     }
 
+    // optional lightning indexers of the full-attention layers (sparse attention), top_k 0 keeps the attention dense
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head,    false);
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size, false);
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k,     false);
+    if (const char * env = getenv("LLAMA_INKLING_SPARSE_TOPK")) {
+        hparams.indexer_top_k = (uint32_t) std::max(0, atoi(env));
+    }
+    if (!hparams.indexer_n_head || !hparams.indexer_head_size) {
+        hparams.indexer_top_k = 0;
+    }
+
     hparams.swa_type                = LLAMA_SWA_TYPE_STANDARD;
     hparams.expert_router_f32       = true;
     hparams.expert_weights_norm_eps = 1e-20f;
@@ -154,6 +165,42 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
         layer.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, TENSOR_NOT_REQUIRED);
         layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
         layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+    }
+
+    // lightning indexers, one per full-attention cache slot (a looped layer has one per pass)
+    if (hparams.indexer_head_size > 0) {
+        const int64_t n_idx_head = hparams.indexer_n_head;
+        const int64_t n_idx_embd = hparams.indexer_head_size;
+
+        int n_found = 0;
+        int n_full  = 0;
+        for (int i = 0; i < (int) hparams.n_layer(); ++i) {
+            if (hparams.is_swa(i)) {
+                continue;
+            }
+            auto & layer = layers[i];
+            const int64_t n_embd_k_gqa = hparams.n_embd_k_gqa(i);
+
+            layer.index_q_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_Q_PROJ, "weight", i), {n_embd, n_idx_head*n_idx_embd}, TENSOR_NOT_REQUIRED);
+            layer.index_k_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_K_PROJ, "weight", i), {n_embd_k_gqa, n_idx_embd},     TENSOR_NOT_REQUIRED);
+            layer.indexer_k_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", i), {n_idx_embd},                   TENSOR_NOT_REQUIRED);
+            layer.indexer_k_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "bias",   i), {n_idx_embd},                   TENSOR_NOT_REQUIRED);
+            layer.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,   "weight", i), {n_embd, n_idx_head},            TENSOR_NOT_REQUIRED);
+
+            const int n = !!layer.index_q_proj + !!layer.index_k_proj + !!layer.indexer_k_norm + !!layer.indexer_k_norm_b + !!layer.indexer_proj;
+            if (n != 0 && n != 5) {
+                throw std::runtime_error(format("inkling2: incomplete lightning indexer for cache slot %d", i));
+            }
+            n_found += n == 5;
+            n_full  += 1;
+        }
+
+        if (n_found != 0 && n_found != n_full) {
+            throw std::runtime_error(format("inkling2: lightning indexers for %d of %d full-attention cache slots", n_found, n_full));
+        }
+        if (n_found == 0) {
+            hparams.indexer_top_k = 0;
+        }
     }
 }
 
@@ -392,9 +439,29 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         }
         sinks = zero;
 
+        // sparse attention: the lightning indexer of this cache slot picks the far cells, see build_attn
+        ggml_tensor * idx_q = nullptr;
+        ggml_tensor * idx_k = nullptr;
+        ggml_tensor * idx_w = nullptr;
+        if (!is_swa && inp->self_far_mask && layer.index_k_proj) {
+            const int64_t n_idx_head = hparams.indexer_n_head;
+            const int64_t n_idx_embd = hparams.indexer_head_size;
+
+            // keys from the cached K (after the convolution and the clip) of all KV heads, then LayerNorm
+            idx_k = build_lora_mm(layer.index_k_proj, ggml_reshape_2d(ctx0, Kcur, n_embd_k_gqa, n_tokens));
+            idx_k = ggml_add(ctx0, ggml_mul(ctx0, ggml_norm(ctx0, idx_k, 1e-5f), layer.indexer_k_norm), layer.indexer_k_norm_b);
+            cb(idx_k, "indexer_k", il);
+
+            // queries and head weights from the normed query input
+            idx_q = ggml_reshape_3d(ctx0, build_lora_mm(layer.index_q_proj, inputs[0]), n_idx_embd, n_idx_head, n_tokens);
+            idx_w = ggml_scale(ctx0, build_lora_mm(layer.indexer_proj, inputs[0]), 1.0f/sqrtf(float(n_idx_embd*n_idx_head)));
+            cb(idx_q, "indexer_q", il);
+            cb(idx_w, "indexer_weights", il);
+        }
+
         cur = build_attn(inp,
                 nullptr, nullptr,
-                Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
+                Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il, idx_q, idx_k, idx_w);
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);

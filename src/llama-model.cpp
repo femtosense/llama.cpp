@@ -3528,6 +3528,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     }
 
                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+                        // inkling2 sparse attention: the indexer keys of the full-attention cache slots
+                        llama_memory_hybrid::layer_filter_cb filter_lid = nullptr;
+                        if ((arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) && hparams.indexer_top_k > 0) {
+                            filter_lid = [&](uint32_t il) {
+                                return il < hparams.n_layer() && !hparams.is_swa(il) && layers[il].index_k_proj != nullptr;
+                            };
+                        }
+
                         // Use hybrid-iswa for hybrid models with SWA
                         res = new llama_memory_hybrid_iswa(
                             /* model             */ *this,
@@ -3548,7 +3556,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
                             /* attn_type_k_swa   */ params.type_k_swa,
-                            /* attn_type_v_swa   */ params.type_v_swa);
+                            /* attn_type_v_swa   */ params.type_v_swa,
+                            /* filter_lid        */ std::move(filter_lid));
                     } else if (needs_mem_idx) {
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(

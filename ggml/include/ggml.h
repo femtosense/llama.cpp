@@ -2324,6 +2324,15 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // Each query attends to its own list of K/V cells instead of all n_kv cells.
+    // cells: [n_cells, n_batch, 1, ne3] I32 cell indices, -1 entries are skipped.
+    // The mask (optional) is read at the listed cell, an indexed bias by list entry: bias_idxs is [n_cells, n_batch*ne3].
+    // A cell listed twice is attended twice. Not compatible with ggml_flash_attn_ext_rows. Set NULL to disable.
+    // Set the cells before the bias.
+    GGML_API void ggml_flash_attn_ext_set_cells(
+            struct ggml_tensor * a,
+            struct ggml_tensor * cells);
+
     GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks),

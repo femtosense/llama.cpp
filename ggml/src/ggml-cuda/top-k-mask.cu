@@ -172,6 +172,13 @@ static __global__ void top_k_rows_kernel(
     }
     __syncthreads();
 
+    // picks that are already in ascending order (e.g. the persistent top-k) keep their positions
+    int ascending = 1;
+    for (int64_t j = threadIdx.x; j + 1 < n_top; j += blockDim.x) {
+        ascending &= picks[j] < picks[j + 1];
+    }
+    ascending = __syncthreads_and(ascending);
+
     const int64_t e = int64_t(blockIdx.y)*blockDim.x + threadIdx.x;
     if (e < n_res) {
         int32_t c = -1;
@@ -179,9 +186,12 @@ static __global__ void top_k_rows_kernel(
         if (e < n_top*n_blk) {
             const int64_t k = e / n_blk;
             const int32_t p = picks[k];
-            int64_t r = 0;
-            for (int64_t j = 0; j < n_top; ++j) {
-                r += picks[j] < p || (picks[j] == p && j < k);
+            int64_t r = k;
+            if (!ascending) {
+                r = 0;
+                for (int64_t j = 0; j < n_top; ++j) {
+                    r += picks[j] < p || (picks[j] == p && j < k);
+                }
             }
             d = r*n_blk + e % n_blk;
             bool live = p >= 0 && p < n_pick;

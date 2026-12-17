@@ -372,6 +372,8 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+# timing of the inkling2 sparse attention decode step, op by op (run it manually)
+llama_build(test-sparse-decode-bench.cpp LINK ggml)
 
 # the internal ops of the MoE expert cache, on the devices that have them
 llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)

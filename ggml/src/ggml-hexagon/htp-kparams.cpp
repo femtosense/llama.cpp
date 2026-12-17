@@ -336,7 +336,7 @@ static bool htp_kparams_solve_flash_attn(
     }
 
     // K/V row lists and dense (non-indexed) bias are not supported
-    if (op->src[5] != nullptr || (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op))) {
+    if (op->src[5] != nullptr || op->src[8] != nullptr || (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op))) {
         return false;
     }
 

@@ -9000,6 +9000,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * kv_rows = dst->src[5];
     const ggml_tensor * bias      = dst->src[6];
     const ggml_tensor * bias_idxs = dst->src[7];
+    const ggml_tensor * cells     = dst->src[8];
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -9106,6 +9107,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
 
+        // with cells the loop runs over the cell list of this query
+        const int32_t * cell_list = cells ? (const int32_t *) ((const char *) cells->data + iq1*cells->nb[1] + iq3*cells->nb[3]) : nullptr;
+
         // bias rows of this query and head, queries of all streams are flattened
         const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
         const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1)*bias_idxs->nb[1]) : nullptr;
@@ -9114,11 +9118,18 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
-        for (int64_t ic = ic_start; ic < ic_end; ++ic) {
+        for (int64_t ie = ic_start; ie < ic_end; ++ie) {
+            const int64_t ic = cell_list ? cell_list[ie] : ie;
+            if (ic < 0) {
+                continue;
+            }
+
             float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (bias_row) {
-                GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
-                mv += bias_row[bins[ic]];
+                // with cells the bias is indexed by list entry
+                const int32_t bin = bins[cell_list ? ie : ic];
+                GGML_ASSERT(bin >= 0 && bin < n_bins);
+                mv += bias_row[bin];
             }
             mv *= slope;
             if (mv == -INFINITY) {
@@ -9646,12 +9657,13 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking)
     const bool use_ref = params->use_ref;
 
-    // with kv_rows the loops run over the mask columns, the split KV path does not support it
+    // with kv_rows the loops run over the mask columns, with cells over the cell lists, the split KV path supports neither
     const ggml_tensor * kv_rows = dst->src[5];
-    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
+    const ggml_tensor * cells   = dst->src[8];
+    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : cells ? cells->ne[0] : nek1;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+    const bool use_split_kv_path = !use_ref && !kv_rows && !cells && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;
@@ -9708,7 +9720,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
-        bool use_tiled = !use_ref &&
+        bool use_tiled = !use_ref && !cells &&
                                (q->type == GGML_TYPE_F32 &&
                                 kv_is_f32_or_f16 &&
                                 k->type == v->type &&
@@ -12443,6 +12455,90 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+// sparse attention with a near window (inkling2), from the positions of the cache cells on the device
+//   cell_pos F32 [n_kv, 1, 1, n_stream]: the position of each cell, negative for an empty cell
+//   q_pos    F32 [n_tps, 1, 1, n_stream]: the position of each query
+
+// near cells: dst I32 [n_near, n_tps, 1, n_stream], entry d is the cell at distance d from the query, -1 if none.
+// Of the cells that share a distance the highest one is near, the others are far cells (see far mask).
+static void ggml_compute_forward_near_cells(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * cell_pos = dst->src[0];
+    const ggml_tensor * q_pos    = dst->src[1];
+
+    GGML_ASSERT(cell_pos->type == GGML_TYPE_F32 && q_pos->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[1] == q_pos->ne[0] && dst->ne[3] == q_pos->ne[3] && cell_pos->ne[3] == dst->ne[3]);
+
+    const int64_t n_kv   = cell_pos->ne[0];
+    const int64_t n_near = dst->ne[0];
+    const int64_t n_tps  = dst->ne[1];
+    const int64_t n_rows = n_tps*dst->ne[3];
+
+    for (int64_t ir = params->ith; ir < n_rows; ir += params->nth) {
+        const int64_t it = ir % n_tps;
+        const int64_t is = ir / n_tps;
+
+        const float   q    = *(const float *) ((const char *) q_pos->data + it*q_pos->nb[0] + is*q_pos->nb[3]);
+        const char  * cp   = (const char *) cell_pos->data + is*cell_pos->nb[3];
+        int32_t     * near = (int32_t *) dst->data + ir*n_near;
+
+        std::fill(near, near + n_near, -1);
+        for (int64_t j = 0; j < n_kv; ++j) {
+            const float p = *(const float *) (cp + j*cell_pos->nb[0]);
+            if (p < 0.0f || p > q) {
+                continue;
+            }
+            const int64_t d = (int64_t) (q - p);
+            if (d < n_near) {
+                near[d] = (int32_t) j;
+            }
+        }
+    }
+}
+
+// far mask: dst F16 [n_kv, n_tps, 1, n_stream], 0 for the visible cells that are not in the near list of the query
+// (src[2], see near cells), -inf elsewhere
+static void ggml_compute_forward_far_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * cell_pos = dst->src[0];
+    const ggml_tensor * q_pos    = dst->src[1];
+    const ggml_tensor * near     = dst->src[2];
+
+    GGML_ASSERT(cell_pos->type == GGML_TYPE_F32 && q_pos->type == GGML_TYPE_F32 && near->type == GGML_TYPE_I32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F16 && ggml_is_contiguous(dst) && ggml_is_contiguous(near));
+    GGML_ASSERT(dst->ne[0] == cell_pos->ne[0] && dst->ne[1] == q_pos->ne[0] && near->ne[1] == dst->ne[1] && near->ne[3] == dst->ne[3]);
+
+    const int64_t n_kv   = dst->ne[0];
+    const int64_t n_near = near->ne[0];
+    const int64_t n_tps  = dst->ne[1];
+    const int64_t n_rows = n_tps*dst->ne[3];
+
+    const ggml_fp16_t keep = GGML_CPU_FP32_TO_FP16(0.0f);
+    const ggml_fp16_t drop = GGML_CPU_FP32_TO_FP16(-INFINITY);
+
+    for (int64_t ir = params->ith; ir < n_rows; ir += params->nth) {
+        const int64_t it = ir % n_tps;
+        const int64_t is = ir / n_tps;
+
+        const float     q     = *(const float *) ((const char *) q_pos->data + it*q_pos->nb[0] + is*q_pos->nb[3]);
+        const char    * cp    = (const char *) cell_pos->data + is*cell_pos->nb[3];
+        const int32_t * nrow  = (const int32_t *) near->data + ir*n_near;
+        ggml_fp16_t   * mrow  = (ggml_fp16_t *) dst->data + ir*n_kv;
+
+        for (int64_t j = 0; j < n_kv; ++j) {
+            const float p = *(const float *) (cp + j*cell_pos->nb[0]);
+            bool far = p >= 0.0f && p <= q;
+            if (far) {
+                const int64_t d = (int64_t) (q - p);
+                far = d >= n_near || nrow[d] != j;
+            }
+            mrow[j] = far ? keep : drop;
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12451,6 +12547,8 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_near_cells", ggml_compute_forward_near_cells     },
+    { "ggml_internal_far_mask",   ggml_compute_forward_far_mask       },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

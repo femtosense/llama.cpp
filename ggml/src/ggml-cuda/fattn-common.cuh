@@ -1408,10 +1408,13 @@ void launch_fattn(
     const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
     const ggml_tensor * bias      = bias_indexed ? dst->src[6] : nullptr;
     const ggml_tensor * bias_idxs = bias_indexed ? dst->src[7] : nullptr;
+    const ggml_tensor * cells     = ggml_flash_attn_ext_get_cells(dst);
 
-    // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows
-    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : K->ne[1];
+    // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows,
+    // with cells (vec kernel only) over the cell list of each query
+    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : cells ? cells->ne[0] : K->ne[1];
     GGML_ASSERT(!kv_rows || !use_sparse);
+    GGML_ASSERT(!cells || (!use_sparse && !stream_k && ncols1 == 1 && bias_indexed));
 
     ggml_tensor * KQV = dst;
 
@@ -1560,7 +1563,7 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+    const bool scan_mask = !bias_indexed && !use_sparse && !cells && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -1708,7 +1711,7 @@ void launch_fattn(
         mask ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
         KV_max.ptr,
-        kv_rows ? (const int *) kv_rows->data : nullptr,
+        kv_rows ? (const int *) kv_rows->data : cells ? (const int *) cells->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01, Q->ne[2], Q->ne[3],

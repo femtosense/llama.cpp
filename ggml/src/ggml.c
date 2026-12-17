@@ -5653,6 +5653,25 @@ void ggml_flash_attn_ext_set_sinks(
     a->src[4] = sinks;
 }
 
+void ggml_flash_attn_ext_set_cells(
+        struct ggml_tensor * a,
+        struct ggml_tensor * cells) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+
+    if (!cells) {
+        a->src[8] = NULL;
+        return;
+    }
+
+    const struct ggml_tensor * q = a->src[0];
+
+    GGML_ASSERT(a->src[5] == NULL && a->src[7] == NULL);
+    GGML_ASSERT(cells->type == GGML_TYPE_I32 && ggml_is_contiguous(cells));
+    GGML_ASSERT(cells->ne[1] == q->ne[1] && cells->ne[2] == 1 && cells->ne[3] == q->ne[3]);
+
+    a->src[8] = cells;
+}
+
 // deprecated
 void ggml_flash_attn_ext_add_sinks(
         struct ggml_tensor * a,
@@ -5678,17 +5697,19 @@ static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) 
     const struct ggml_tensor * rows      = a->src[5];
     const struct ggml_tensor * bias      = a->src[6];
     const struct ggml_tensor * bias_idxs = a->src[7];
+    const struct ggml_tensor * cells     = a->src[8];
 
-    if (!q || !k || !a->src[2] || !mask) {
+    // with cell lists the mask is optional and the bias is indexed by list entry
+    if (!q || !k || !a->src[2] || (!mask && !cells)) {
         return false;
     }
-    if (mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask)) {
+    if (mask && (mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask))) {
         return false;
     }
-    if (mask->ne[0] != (rows ? rows->ne[0] : k->ne[1]) || mask->ne[1] != q->ne[1]) {
+    if (mask && (mask->ne[0] != (rows ? rows->ne[0] : k->ne[1]) || mask->ne[1] != q->ne[1])) {
         return false;
     }
-    if (mask->ne[2] != 1 || mask->ne[3] != q->ne[3]) {
+    if (mask && (mask->ne[2] != 1 || mask->ne[3] != q->ne[3])) {
         return false;
     }
     if (rows && (rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) ||
@@ -5717,7 +5738,7 @@ static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) 
     if (bias_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(bias_idxs) || !ggml_is_matrix(bias_idxs)) {
         return false;
     }
-    if (bias_idxs->ne[0] != mask->ne[0] || bias_idxs->ne[1] != bias->ne[2]) {
+    if (bias_idxs->ne[0] != (cells ? cells->ne[0] : mask->ne[0]) || bias_idxs->ne[1] != bias->ne[2]) {
         return false;
     }
     return true;

@@ -1860,6 +1860,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
+            // cell lists are not supported
+            if (ggml_flash_attn_ext_get_cells(op) != NULL) {
+                return false;
+            }
             // indexed bias: added by the dense (non-vec and vec) kernels; not with K/V row lists
             if (ggml_flash_attn_ext_has_bias(op) && (op->src[7] == NULL || op->src[5] != NULL)) {
                 return false;

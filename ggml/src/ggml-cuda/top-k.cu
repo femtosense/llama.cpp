@@ -1,5 +1,6 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
+#include "top-k-persistent.cuh"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -23,6 +24,11 @@
 #        define GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC_FEW_ROWS 1024
 #    endif
 #endif // GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC_FEW_ROWS
+
+// rows at least this long use the persistent radix select (one cooperative group of CTAs per row), 0 disables
+#ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_PERSISTENT
+#    define GGML_CUDA_TOP_K_NCOLS_THRESHOLD_PERSISTENT 2048
+#endif // GGML_CUDA_TOP_K_NCOLS_THRESHOLD_PERSISTENT
 
 #ifdef GGML_CUDA_USE_CUB
 #    include <cub/cub.cuh>
@@ -334,6 +340,11 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
 
     const int device = ggml_cuda_get_device();
+
+    if (GGML_CUDA_TOP_K_NCOLS_THRESHOLD_PERSISTENT > 0 && ncols >= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_PERSISTENT &&
+            ggml_cuda_top_k_persistent(pool, src0_d, dst_d, ncols, nrows, k, stream)) {
+        return;
+    }
 
 #ifdef CUB_TOP_K_AVAILABLE
     // a single row always uses DeviceTopK if available
